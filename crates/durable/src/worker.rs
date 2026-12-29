@@ -28,6 +28,12 @@ pub struct WorkerOptions {
     /// The longest wait before it notices a task that was queued by another process,
     /// or whose delay is over.
     pub poll_interval: Duration,
+    /// The shortest wait between two tasks that this worker takes over because their
+    /// lease ended, so that a restart does not start them all at once. It takes one at a
+    /// time, and other tasks do not wait for them. Zero turns this and the jitter off.
+    pub takeover_interval: Duration,
+    /// The most that it adds to each of these waits, at random.
+    pub takeover_jitter: Duration,
     /// Of a command that sets no maximum of its own.
     pub max_attempts: NonZeroU32,
     /// The wait after the first failed attempt.
@@ -80,20 +86,26 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = pin!(shutdown);
         let mut running = JoinSet::new();
+        // Since when and how long it takes over no leftover task. `None` allows one now.
+        let mut takeover_wait: Option<(Instant, Duration)> = None;
         loop {
             // Created before the claim, so that it also sees a task queued during it.
             let queued = self.engine.queued().notified();
             let free = self.options.concurrency.get() - running.len();
             if free > 0 {
-                self.start(free, &mut running).await;
+                self.start(free, &mut takeover_wait, &mut running).await;
             }
             let has_room = running.len() < self.options.concurrency.get();
+            let next_look = takeover_wait.map_or(self.options.poll_interval, |(since, wait)| {
+                let left = wait.saturating_sub(since.elapsed());
+                left.min(self.options.poll_interval)
+            });
             tokio::select! {
                 biased;
                 () = &mut shutdown => break,
                 Some(ended) = running.join_next() => log_panic(ended),
                 () = queued, if has_room => {}
-                () = sleep(self.options.poll_interval), if has_room => {}
+                () = sleep(next_look), if has_room => {}
             }
         }
         while let Some(ended) = running.join_next().await {
@@ -101,15 +113,28 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         }
     }
 
-    async fn start(&self, limit: usize, running: &mut JoinSet<()>) {
+    async fn start(
+        &self,
+        limit: usize,
+        takeover_wait: &mut Option<(Instant, Duration)>,
+        running: &mut JoinSet<()>,
+    ) {
+        takeover_wait.take_if(|(since, wait)| since.elapsed() >= *wait);
+        let is_paced = !self.options.takeover_interval.is_zero();
+        let max_leftovers = match takeover_wait {
+            Some(_) => 0,
+            None if is_paced => 1,
+            None => limit,
+        };
         let program = self.engine.program().id();
         let lease_end = Instant::now() + self.options.lease;
-        let claim = self
-            .engine
-            .driver()
-            .claim(&program, limit, self.options.lease);
+        let driver = self.engine.driver();
+        let claim = driver.claim(&program, limit, max_leftovers, self.options.lease);
         match claim.await {
             Ok(tasks) => {
+                if is_paced && tasks.iter().any(|task| task.leftover) {
+                    *takeover_wait = Some((Instant::now(), self.takeover_wait()));
+                }
                 for task in tasks {
                     let worker = self.clone();
                     running.spawn(async move {
@@ -224,7 +249,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             sleep(self.options.lease / parts.get()).await;
             let renewed_at = Instant::now();
             let driver = self.engine.driver();
-            let renewal = driver.reschedule(lease, self.options.lease, AttemptUse::Counts);
+            let renewal = driver.reschedule(lease, self.options.lease, AttemptUse::Continues);
             match timeout_at(lease_end, renewal).await {
                 Ok(Ok(true)) => lease_end = renewed_at + self.options.lease,
                 Ok(Ok(false)) | Err(_) => return,
@@ -279,6 +304,11 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         let rescheduled = driver.reschedule(task.lease(), delay, attempt);
         rescheduled.await.map_err(Error::Driver)?;
         Ok(())
+    }
+
+    fn takeover_wait(&self) -> Duration {
+        let jitter = rand::random_range(Duration::ZERO..=self.options.takeover_jitter);
+        self.options.takeover_interval.saturating_add(jitter)
     }
 
     fn backoff(&self, attempt: u32) -> Duration {

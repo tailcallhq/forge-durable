@@ -24,6 +24,8 @@ const OPTIONS: WorkerOptions = WorkerOptions {
     lease: Duration::from_millis(500),
     lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_millis(20),
+    takeover_interval: Duration::from_millis(20),
+    takeover_jitter: Duration::from_millis(10),
     max_attempts: NonZeroU32::new(3).unwrap(),
     min_backoff: Duration::from_millis(10),
     backoff_factor: NonZeroU32::new(2).unwrap(),

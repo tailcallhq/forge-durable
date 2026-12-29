@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use diesel::pg::data_types::PgInterval;
-use diesel::sql_types::{Array, BigInt, Interval, Nullable, Text, Uuid as UuidSql};
+use diesel::sql_types::{Array, BigInt, Bool, Interval, Nullable, Text, Uuid as UuidSql};
 use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
@@ -58,6 +58,8 @@ struct ClaimedRow {
     attempts: i64,
     #[diesel(sql_type = Nullable<BigInt>)]
     max_attempts: Option<i64>,
+    #[diesel(sql_type = Bool)]
+    leftover: bool,
 }
 
 impl TryFrom<ClaimedRow> for ClaimedTask {
@@ -83,6 +85,7 @@ impl TryFrom<ClaimedRow> for ClaimedTask {
             command: row.command,
             attempt: u32::try_from(row.attempts).map_err(|_| invalid())?,
             max_attempts,
+            leftover: row.leftover,
         })
     }
 }
@@ -124,11 +127,13 @@ impl Driver for Postgres {
         &self,
         program: &ProgramId,
         limit: usize,
+        max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
         let query = sql_query(include_str!("../sql/claim.sql"))
             .bind::<Text, _>(program.as_str())
             .bind::<BigInt, _>(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind::<BigInt, _>(i64::try_from(max_leftovers).unwrap_or(i64::MAX))
             .bind::<Interval, _>(interval(lease));
         let rows: Vec<ClaimedRow> = self.database.run(async |c| query.load(c).await).await?;
         rows.into_iter().map(ClaimedTask::try_from).collect()
@@ -141,14 +146,15 @@ impl Driver for Postgres {
         attempt: AttemptUse,
     ) -> Result<bool, Error> {
         let unused = match attempt {
-            AttemptUse::Counts => 0_i64,
+            AttemptUse::Continues | AttemptUse::Counts => 0_i64,
             AttemptUse::Unused => 1,
         };
         let query = sql_query(include_str!("../sql/reschedule.sql"))
             .bind::<UuidSql, _>(lease.task_id)
             .bind::<BigInt, _>(i64::from(lease.attempt))
             .bind::<BigInt, _>(unused)
-            .bind::<Interval, _>(interval(delay));
+            .bind::<Interval, _>(interval(delay))
+            .bind::<Bool, _>(attempt == AttemptUse::Continues);
         let updated = self.database.run(async |c| query.execute(c).await).await?;
         Ok(updated > 0)
     }

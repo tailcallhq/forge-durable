@@ -20,6 +20,9 @@ const OPTIONS: WorkerOptions = WorkerOptions {
     lease: Duration::from_secs(1),
     lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_millis(100),
+    // Only one command runs at once, so there is nothing to spread out.
+    takeover_interval: Duration::ZERO,
+    takeover_jitter: Duration::ZERO,
     // You can leave the game and come back as often as you like.
     max_attempts: NonZeroU32::MAX,
     min_backoff: Duration::from_secs(1),

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::mem;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -39,6 +40,8 @@ struct StoredTask {
     attempts: u32,
     max_attempts: Option<NonZeroU32>,
     due_at: Instant,
+    /// Whether `due_at` is the end of a lease.
+    leased: bool,
 }
 
 impl Memory {
@@ -107,6 +110,7 @@ impl Driver for Memory {
                 attempts: 0,
                 max_attempts: task.max_attempts,
                 due_at: Instant::now() + task.delay,
+                leased: false,
             };
             tables.tasks.insert(task.id, stored);
         }
@@ -117,6 +121,7 @@ impl Driver for Memory {
         &self,
         program: &ProgramId,
         limit: usize,
+        max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Infallible> {
         let now = Instant::now();
@@ -127,7 +132,11 @@ impl Driver for Memory {
             .filter(|(_, task)| task.program == *program && task.due_at <= now)
             .collect();
         due.sort_by_key(|(id, task)| (task.due_at, **id));
-        let claimed = due.into_iter().take(limit).map(|(id, task)| {
+        let (leftovers, others): (Vec<_>, Vec<_>) =
+            due.into_iter().partition(|(_, task)| task.leased);
+        let due = leftovers.into_iter().take(max_leftovers).chain(others);
+        let claimed = due.take(limit).map(|(id, task)| {
+            let leftover = mem::replace(&mut task.leased, true);
             task.attempts += 1;
             task.due_at = now + lease;
             ClaimedTask {
@@ -136,6 +145,7 @@ impl Driver for Memory {
                 command: task.command.clone(),
                 attempt: task.attempts,
                 max_attempts: task.max_attempts,
+                leftover,
             }
         });
         Ok(claimed.collect())
@@ -152,6 +162,7 @@ impl Driver for Memory {
             return Ok(false);
         };
         task.due_at = Instant::now() + delay;
+        task.leased = attempt == AttemptUse::Continues;
         if attempt == AttemptUse::Unused {
             task.attempts -= 1;
         }
