@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use durable::{AttemptUse, Backend, ClaimedTask, Commit, Instance, Lease, Outcome, Snapshot};
-use tokio::task::spawn_blocking;
 
 use crate::error::Error;
 use crate::file;
@@ -29,7 +28,8 @@ impl JsonFile {
         change: impl FnOnce(&mut Tables) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let path = self.path.clone();
-        spawn_blocking(move || file::update(&path, change))
+        // A task goes on when the caller is dropped, so no change stops halfway.
+        tokio::spawn(async move { file::update(&path, change).await })
             .await
             .expect("a change does not panic")
     }
@@ -39,10 +39,7 @@ impl Backend for JsonFile {
     type Error = Error;
 
     async fn load(&self, program: &str, instance: &Instance) -> Result<Option<Snapshot>, Error> {
-        let path = self.path.clone();
-        let tables = spawn_blocking(move || file::read(&path))
-            .await
-            .expect("reading does not panic")?;
+        let tables = file::read(&self.path).await?;
         Ok(tables.load(program, instance))
     }
 

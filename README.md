@@ -19,104 +19,105 @@ durable-postgres = { git = "https://github.com/tailcallhq/forge-durable", tag = 
 
 ## Example
 
-A sign-up asks for a confirmation by mail, reminds once, and expires. The complete program is the crate [`examples/signup`](examples/signup/README.md), which keeps its data in a JSON file:
+John De Goes's number guessing game, as a durable program. The complete code is the crate [`guess-number`](crates/guess-number/README.md):
 
 ```bash
-cargo run -p signup -- request ada@example.com
-cargo run -p signup -- worker
+cargo run -p guess-number
 ```
 
-The program is pure. It decides what happens next:
+Kill it at any question and run it again: it asks the same question, and it still knows your name and the number.
+
+The rules are pure. They decide what happens next:
 
 ```rust
-impl Program for Signups {
-    type State = Signup;
+impl Program for GuessNumber {
+    type State = Game;
     type Event = Event;
     type Command = Command;
 
     fn name(&self) -> &str {
-        "signup"
+        "guess-number"
     }
 
-    fn update(&self, event: Event, state: Signup) -> (Cmd<Command>, Signup) {
-        match (event, state) {
-            (Event::Requested { email }, Signup::New) => {
-                let cmd = Cmd::batch([
-                    send(Mail::Confirmation, &email),
-                    Cmd::run(Command::Remind).after(self.remind_after),
-                    Cmd::run(Command::Expire).after(self.expire_after),
-                ]);
-                (cmd, Signup::Waiting { email })
+    fn update(&self, event: Event, game: Game) -> (Cmd<Command>, Game) {
+        match (event, game) {
+            (Event::Started, Game::New | Game::Over) => (ask("What is your name?"), Game::Naming),
+            (Event::Answered(name), Game::Naming) => {
+                (Cmd::run(Command::PickNumber), Game::Picking { name })
             }
-            (Event::Confirmed, Signup::Waiting { email }) => {
-                (send(Mail::Welcome, &email), Signup::Confirmed { email })
-            }
-            (Event::ReminderDue, Signup::Waiting { email }) => {
-                (send(Mail::Reminder, &email), Signup::Waiting { email })
-            }
-            (Event::ExpiryDue, Signup::Waiting { .. }) => (Cmd::none(), Signup::Expired),
-            (
-                Event::NotSent {
-                    mail: Mail::Confirmation,
-                    reason,
-                },
-                Signup::Waiting { .. },
-            ) => (Cmd::none(), Signup::Undeliverable { reason }),
-            // Such as a timer that ends after the confirmation: timers cannot be
-            // cancelled. A lost reminder or welcome changes nothing either.
-            (_, state) => (Cmd::none(), state),
-        }
-    }
-
-    fn failed(&self, command: Command, failure: Failure) -> Event {
-        match command {
-            Command::Send { mail, .. } => Event::NotSent {
-                mail,
-                reason: match failure {
-                    Failure::Failed(message) => message,
-                    Failure::Interrupted => "interrupted".into(),
-                },
-            },
-            // The time has come all the same.
-            Command::Remind => Event::ReminderDue,
-            Command::Expire => Event::ExpiryDue,
-        }
-    }
-}
-```
-
-A handler does the I/O. It performs one command and can return an event:
-
-```rust
-impl<M: Mailer> Handler<Signups> for SignupHandler<M> {
-    type Error = M::Error;
-
-    async fn handle(&self, task: Task<Command>) -> Result<Option<Event>, M::Error> {
-        match task.command {
-            Command::Send { mail, to } => {
-                let message = Message {
-                    idempotency_key: task.id,
-                    to,
-                    subject: subject(mail),
+            (Event::Picked(number), Game::Picking { name }) => (
+                ask(format!("Dear {name}, please guess a number from 1 to 5:")),
+                Game::Guessing { name, number },
+            ),
+            (Event::Answered(guess), Game::Guessing { name, number }) => {
+                let result = match guess.parse::<u32>() {
+                    Ok(guess) if number == guess => format!("You guessed right, {name}!"),
+                    Ok(_) => format!("You guessed wrong, {name}! The number was: {number}"),
+                    Err(_) => {
+                        let again = ask("That is not a number. Please guess again:");
+                        return (again, Game::Guessing { name, number });
+                    }
                 };
-                self.mailer.deliver(message).await?;
-                Ok(None)
+                let question = format!("{result}\nDo you want to continue, {name}? (y/n)");
+                (ask(question), Game::Deciding { name })
             }
-            // The engine did the waiting.
-            Command::Remind => Ok(Some(Event::ReminderDue)),
-            Command::Expire => Ok(Some(Event::ExpiryDue)),
+            (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
+                "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
+                "n" => (Cmd::none(), Game::Over),
+                _ => (ask("Please answer y or n:"), Game::Deciding { name }),
+            },
+            (Event::Left, _) => (Cmd::none(), Game::Over),
+            // Such as a start while a game is running: it goes on where it was.
+            (_, game) => (Cmd::none(), game),
         }
+    }
+
+    fn failed(&self, _: Command, _: Failure) -> Event {
+        Event::Left
     }
 }
 ```
 
-A worker runs the queued commands. Here, `engine` is `Engine::new(SIGNUPS, JsonFile::new("signups.json"))`:
+A handler does the I/O. It performs one command and returns an event:
 
 ```rust
-async fn work(engine: Engine<Signups, JsonFile>) {
-    let worker = Worker::new(engine, SignupHandler::new(Console), OPTIONS);
-    println!("working until Ctrl-C");
-    worker.run(interrupted()).await;
+impl Handler<GuessNumber> for Console {
+    type Error = io::Error;
+
+    async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
+        let event = match task.command {
+            Command::Ask(question) => {
+                println!("{question}");
+                match self.input.lock().await.next_line().await? {
+                    Some(answer) => Event::Answered(answer.trim().into()),
+                    None => Event::Left,
+                }
+            }
+            Command::PickNumber => Event::Picked(rand::random_range(1..=5)),
+        };
+        Ok(Some(event))
+    }
+}
+```
+
+The engine stores the game, here in a JSON file, and the worker runs the commands until the game is over:
+
+```rust
+#[tokio::main]
+async fn main() -> Result<(), Error<durable_json::Error>> {
+    // The worker reports problems through `tracing`.
+    tracing_subscriber::fmt().init();
+
+    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
+    let game = game();
+    engine.send(&game, Event::Started).await?;
+
+    let worker = Worker::new(engine.clone(), Console::new(), OPTIONS);
+    let mut result = Ok(());
+    worker
+        .run(async { result = over(&engine, &game).await })
+        .await;
+    result
 }
 ```
 

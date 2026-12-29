@@ -2,6 +2,8 @@
 //! every backend must do.
 
 use std::fs;
+use std::sync::mpsc;
+use std::thread::{sleep, spawn};
 use std::time::Duration;
 
 use durable::{
@@ -10,6 +12,8 @@ use durable::{
 use durable_json::{Error, JsonFile};
 use pretty_assertions::assert_eq;
 use tempfile::tempdir;
+use tokio::runtime::Runtime;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 fn commit(state: &str) -> Commit {
@@ -69,4 +73,54 @@ async fn a_state_that_is_not_json_is_refused() {
     let error = JsonFile::new(&path).commit("p", commit("{")).await;
     assert!(matches!(error, Err(Error::NotJson(_))), "{error:?}");
     assert!(!path.exists());
+}
+
+/// Large, so that a change can be interrupted in the middle of a write.
+fn large_commit(id: u64) -> Commit {
+    let mut commit = commit(&format!("\"{}\"", "x".repeat(200_000)));
+    commit.instance.id = InstanceId::new(id.to_string()).unwrap();
+    commit
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_gives_up_halfway_does_not_keep_the_lock() {
+    let dir = tempdir().unwrap();
+    let store = JsonFile::new(dir.path().join("store.json"));
+    let mut stored = 0;
+    for n in 0..60 {
+        let patience = Duration::from_micros(n * 400);
+        let write = store.commit("p", large_commit(n));
+        if let Ok(outcome) = timeout(patience, write).await {
+            assert_eq!(outcome.unwrap(), Outcome::Applied);
+            stored += 1;
+        }
+    }
+
+    let claim = store.claim("p", 100, Duration::ZERO);
+    let tasks = timeout(Duration::from_secs(30), claim).await.unwrap();
+    let found = tasks.unwrap().len();
+    assert!(found >= stored, "{found} of {stored}");
+}
+
+#[test]
+fn a_shutdown_in_the_middle_of_changes_ends_and_leaves_a_readable_file() {
+    for delay in 0..30 {
+        let dir = tempdir().unwrap();
+        let store = JsonFile::new(dir.path().join("store.json"));
+        let runtime = Runtime::new().unwrap();
+        for n in 0..10 {
+            let store = store.clone();
+            runtime.spawn(async move { store.commit("p", large_commit(n)).await });
+        }
+        sleep(Duration::from_millis(delay));
+        let (ended, wait) = mpsc::channel();
+        spawn(move || {
+            drop(runtime);
+            ended.send(()).unwrap();
+        });
+        wait.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let load = async { store.load("p", &large_commit(0).instance).await };
+        Runtime::new().unwrap().block_on(load).unwrap();
+    }
 }
