@@ -6,8 +6,7 @@ use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    Cause, Cmd, Commit, Driver, Failure, Instance, InstanceId, Json, OrgId, Outcome, Owner,
-    Program, UserId,
+    Cause, Commit, Driver, Instance, InstanceId, Json, OrgId, Outcome, Owner, ProgramId, UserId,
 };
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -19,23 +18,8 @@ const LIMITS: Limits = Limits {
     max_connections: 1,
 };
 
-/// A program that does nothing, as drivers never look into states and commands.
-struct TestDatabase;
-
-impl Program for TestDatabase {
-    type State = u32;
-    type Event = ();
-    type Command = u32;
-
-    fn name(&self) -> &str {
-        "test-database"
-    }
-
-    fn update(&self, (): (), state: u32) -> (Cmd<u32>, u32) {
-        (Cmd::none(), state)
-    }
-
-    fn failed(&self, _: u32, _: Failure) {}
+fn program() -> ProgramId {
+    ProgramId::new("test-database".into()).unwrap()
 }
 
 fn url() -> String {
@@ -44,7 +28,7 @@ fn url() -> String {
 }
 
 async fn claim(postgres: &Postgres) -> Result<(), Error> {
-    let claimed = postgres.claim(&TestDatabase, 1, Duration::ZERO).await?;
+    let claimed = postgres.claim::<u32>(&program(), 1, Duration::ZERO).await?;
     assert_eq!(claimed, Vec::new());
     Ok(())
 }
@@ -131,12 +115,12 @@ async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
         user_id: UserId::new("user".into()).unwrap(),
     };
     let id = InstanceId::new(id.into()).unwrap();
-    let commit = Commit {
+    let commit: Commit<u32, u32> = Commit {
         instance: Instance { owner, id },
         base: None,
         state: Json::from_stored("0".into()),
         tasks: Vec::new(),
         cause: Cause::Unnamed,
     };
-    postgres.commit(&TestDatabase, commit).await
+    postgres.commit(&program(), commit).await
 }

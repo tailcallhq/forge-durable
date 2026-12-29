@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Json, Lease, OrgId, Outcome,
-    Owner, Snapshot, UserId,
+    Owner, ProgramId, Snapshot, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -48,7 +48,7 @@ struct StoredTask {
 }
 
 impl Tables {
-    pub fn load<S>(&self, program: &str, instance: &Instance) -> Option<Snapshot<S>> {
+    pub fn load<S>(&self, program: &ProgramId, instance: &Instance) -> Option<Snapshot<S>> {
         let key = Key::new(program, instance);
         let stored = self.instances.iter().find(|stored| stored.key == key)?;
         Some(Snapshot {
@@ -58,7 +58,11 @@ impl Tables {
     }
 
     /// Checks everything before it changes anything.
-    pub fn commit<S, C>(&mut self, program: &str, commit: Commit<S, C>) -> Result<Outcome, Error> {
+    pub fn commit<S, C>(
+        &mut self,
+        program: &ProgramId,
+        commit: Commit<S, C>,
+    ) -> Result<Outcome, Error> {
         let key = Key::new(program, &commit.instance);
         let index = self.instances.iter().position(|stored| stored.key == key);
         let stored = index.map(|index| &self.instances[index]);
@@ -115,7 +119,7 @@ impl Tables {
 
     pub fn claim<C>(
         &mut self,
-        program: &str,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask<C>>, Error> {
@@ -123,7 +127,7 @@ impl Tables {
         let mut due: Vec<_> = self
             .tasks
             .iter_mut()
-            .filter(|task| task.instance.program == program && task.due_at <= now)
+            .filter(|task| task.instance.program == program.as_str() && task.due_at <= now)
             .collect();
         due.sort_by_key(|task| (task.due_at, task.id));
         due.into_iter()
@@ -171,9 +175,9 @@ impl Tables {
 }
 
 impl Key {
-    fn new(program: &str, instance: &Instance) -> Self {
+    fn new(program: &ProgramId, instance: &Instance) -> Self {
         Self {
-            program: program.into(),
+            program: program.as_str().into(),
             org_id: instance.owner.org_id.as_str().into(),
             user_id: instance.owner.user_id.as_str().into(),
             id: instance.id.as_str().into(),

@@ -84,12 +84,12 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     }
 
     async fn start(&self, limit: usize, running: &mut JoinSet<()>) {
-        let program = self.engine.program();
+        let program = self.engine.program().id();
         let lease_end = Instant::now() + self.options.lease;
         let claim = self
             .engine
             .driver()
-            .claim(program, limit, self.options.lease);
+            .claim(&program, limit, self.options.lease);
         match claim.await {
             Ok(tasks) => {
                 for task in tasks {
@@ -102,7 +102,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
                 }
             }
             Err(error) => {
-                tracing::error!(program = program.name(), ?error, "could not claim tasks")
+                tracing::error!(program = program.as_str(), ?error, "could not claim tasks")
             }
         }
     }

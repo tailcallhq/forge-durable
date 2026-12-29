@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Json, Lease, Outcome, Program,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Json, Lease, Outcome, ProgramId,
     Snapshot,
 };
 
@@ -22,7 +22,7 @@ pub struct Memory {
 #[derive(Default)]
 struct Tables {
     /// By program and instance.
-    instances: HashMap<(String, Instance), StoredInstance>,
+    instances: HashMap<(ProgramId, Instance), StoredInstance>,
     tasks: HashMap<Uuid, StoredTask>,
 }
 
@@ -34,7 +34,7 @@ struct StoredInstance {
 }
 
 struct StoredTask {
-    program: String,
+    program: ProgramId,
     instance: Instance,
     command: String,
     attempts: u32,
@@ -58,12 +58,12 @@ impl Tables {
 impl Driver for Memory {
     type Error = Infallible;
 
-    async fn load<P: Program>(
+    async fn load<S: 'static>(
         &self,
-        program: &P,
+        program: &ProgramId,
         instance: &Instance,
-    ) -> Result<Option<Snapshot<P::State>>, Infallible> {
-        let key = (program.name().to_owned(), instance.clone());
+    ) -> Result<Option<Snapshot<S>>, Infallible> {
+        let key = (program.clone(), instance.clone());
         let tables = self.tables();
         let stored = tables.instances.get(&key);
         Ok(stored.map(|stored| Snapshot {
@@ -72,12 +72,12 @@ impl Driver for Memory {
         }))
     }
 
-    async fn commit<P: Program>(
+    async fn commit<S: 'static, C: 'static>(
         &self,
-        program: &P,
-        commit: Commit<P::State, P::Command>,
+        program: &ProgramId,
+        commit: Commit<S, C>,
     ) -> Result<Outcome, Infallible> {
-        let key = (program.name().to_owned(), commit.instance.clone());
+        let key = (program.clone(), commit.instance.clone());
         let mut tables = self.tables();
         let stored = tables.instances.get(&key);
         let version = stored.map(|instance| instance.version);
@@ -106,7 +106,7 @@ impl Driver for Memory {
         }
         for task in commit.tasks {
             let stored = StoredTask {
-                program: program.name().to_owned(),
+                program: program.clone(),
                 instance: commit.instance.clone(),
                 command: task.command.into_string(),
                 attempts: 0,
@@ -118,18 +118,18 @@ impl Driver for Memory {
         Ok(Outcome::Applied)
     }
 
-    async fn claim<P: Program>(
+    async fn claim<C: 'static>(
         &self,
-        program: &P,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask<P::Command>>, Infallible> {
+    ) -> Result<Vec<ClaimedTask<C>>, Infallible> {
         let now = Instant::now();
         let mut tables = self.tables();
         let mut due: Vec<_> = tables
             .tasks
             .iter_mut()
-            .filter(|(_, task)| task.program == program.name() && task.due_at <= now)
+            .filter(|(_, task)| task.program == *program && task.due_at <= now)
             .collect();
         due.sort_by_key(|(id, task)| (task.due_at, **id));
         let claimed = due.into_iter().take(limit).map(|(id, task)| {

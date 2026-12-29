@@ -1,4 +1,4 @@
-use durable::{Cmd, Failure, Program};
+use durable::{Cmd, Failure, Program, ProgramId};
 use serde::{Deserialize, Serialize};
 
 pub struct GuessNumber;
@@ -48,8 +48,8 @@ impl Program for GuessNumber {
     type Event = Event;
     type Command = Command;
 
-    fn name(&self) -> &str {
-        "guess-number"
+    fn id(&self) -> ProgramId {
+        ProgramId::new("guess-number".into()).expect("the id is valid")
     }
 
     fn update(&self, event: Event, game: Game) -> (Cmd<Command>, Game) {

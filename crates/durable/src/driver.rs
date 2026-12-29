@@ -4,36 +4,36 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::{Instance, Json, Program};
+use crate::{Instance, Json, ProgramId};
 
-/// Where instances and their tasks are stored, apart for each [`Program::name`]. It
+/// Where instances and their tasks are stored, apart for each [`ProgramId`]. It
 /// never looks into states and commands, and all times are durations on its own clock.
 pub trait Driver: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Returns `None` for an instance that has had no event yet.
-    fn load<P: Program>(
+    fn load<S: 'static>(
         &self,
-        program: &P,
+        program: &ProgramId,
         instance: &Instance,
-    ) -> impl Future<Output = Result<Option<Snapshot<P::State>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Snapshot<S>>, Self::Error>> + Send;
 
     /// Stores all of the commit, or nothing unless it is [`Outcome::Applied`]. If
     /// several other outcomes fit, it returns any of them.
-    fn commit<P: Program>(
+    fn commit<S: 'static, C: 'static>(
         &self,
-        program: &P,
-        commit: Commit<P::State, P::Command>,
+        program: &ProgramId,
+        commit: Commit<S, C>,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
 
     /// Leases up to `limit` tasks that are due, longest due first, and counts an
     /// attempt for each. No one else gets them before the lease ends.
-    fn claim<P: Program>(
+    fn claim<C: 'static>(
         &self,
-        program: &P,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> impl Future<Output = Result<Vec<ClaimedTask<P::Command>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<ClaimedTask<C>>, Self::Error>> + Send;
 
     /// Makes the lease end this long from now. Like the methods below, it returns
     /// whether the lease was still held, and changes nothing if not.

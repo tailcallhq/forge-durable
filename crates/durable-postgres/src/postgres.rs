@@ -7,7 +7,7 @@ use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Json, Lease, OrgId,
-    Outcome, Owner, Program, Snapshot, UserId,
+    Outcome, Owner, ProgramId, Snapshot, UserId,
 };
 use uuid::Uuid;
 
@@ -90,12 +90,12 @@ impl<C> TryFrom<ClaimedRow> for ClaimedTask<C> {
 impl Driver for Postgres {
     type Error = Error;
 
-    async fn load<P: Program>(
+    async fn load<S: 'static>(
         &self,
-        program: &P,
+        program: &ProgramId,
         instance: &Instance,
-    ) -> Result<Option<Snapshot<P::State>>, Error> {
-        let (program, org_id, user_id, id) = key(program.name(), instance);
+    ) -> Result<Option<Snapshot<S>>, Error> {
+        let (program, org_id, user_id, id) = key(program, instance);
         let query = sql_query(include_str!("../sql/load.sql"))
             .bind::<Text, _>(program)
             .bind::<Text, _>(org_id)
@@ -111,27 +111,27 @@ impl Driver for Postgres {
         }))
     }
 
-    async fn commit<P: Program>(
+    async fn commit<S: 'static, C: 'static>(
         &self,
-        program: &P,
-        commit: Commit<P::State, P::Command>,
+        program: &ProgramId,
+        commit: Commit<S, C>,
     ) -> Result<Outcome, Error> {
         self.database
             .run(async |c| {
-                c.transaction(async |c| write(c, program.name(), &commit).await)
+                c.transaction(async |c| write(c, program, &commit).await)
                     .await
             })
             .await
     }
 
-    async fn claim<P: Program>(
+    async fn claim<C: 'static>(
         &self,
-        program: &P,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask<P::Command>>, Error> {
+    ) -> Result<Vec<ClaimedTask<C>>, Error> {
         let query = sql_query(include_str!("../sql/claim.sql"))
-            .bind::<Text, _>(program.name())
+            .bind::<Text, _>(program.as_str())
             .bind::<BigInt, _>(i64::try_from(limit).unwrap_or(i64::MAX))
             .bind::<Interval, _>(interval(lease));
         let rows: Vec<ClaimedRow> = self.database.run(async |c| query.load(c).await).await?;
@@ -172,17 +172,17 @@ impl Driver for Postgres {
 
 type Key<'a> = (&'a str, &'a str, &'a str, &'a str);
 
-fn key<'a>(program: &'a str, instance: &'a Instance) -> Key<'a> {
+fn key<'a>(program: &'a ProgramId, instance: &'a Instance) -> Key<'a> {
     let owner = &instance.owner;
     let (org_id, user_id) = (owner.org_id.as_str(), owner.user_id.as_str());
-    (program, org_id, user_id, instance.id.as_str())
+    (program.as_str(), org_id, user_id, instance.id.as_str())
 }
 
 /// Checks everything before it writes anything, so the caller can also end the
 /// transaction normally when the commit does not apply.
 async fn write<S, C>(
     c: &mut AsyncPgConnection,
-    program: &str,
+    program: &ProgramId,
     commit: &Commit<S, C>,
 ) -> QueryResult<Outcome> {
     let key = key(program, &commit.instance);
