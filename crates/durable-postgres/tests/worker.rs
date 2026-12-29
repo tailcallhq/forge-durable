@@ -5,8 +5,8 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use durable::{
-    Cmd, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, Task, UserId,
-    Worker, WorkerOptions,
+    Cmd, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramName, Task,
+    UserId, Worker, WorkerOptions,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -31,7 +31,7 @@ const OPTIONS: WorkerOptions = WorkerOptions {
 /// Adds up the squares of numbers, each in a command of its own.
 struct Squares {
     /// Differs between tests, which share a database.
-    name: String,
+    name: ProgramName,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -54,8 +54,8 @@ impl Program for Squares {
     type Event = Event;
     type Command = Square;
 
-    fn name(&self) -> &str {
-        &self.name
+    fn name(&self) -> ProgramName {
+        self.name.clone()
     }
 
     fn update(&self, event: Event, state: Sum) -> (Cmd<Square>, Sum) {
@@ -95,18 +95,18 @@ impl Handler<Squares> for Multiply {
     }
 }
 
-async fn engine(name: &str) -> Engine<Squares, Postgres> {
+async fn engine(name: &ProgramName) -> Engine<Squares, Postgres> {
     let url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
     let postgres = Postgres::new(&url, LIMITS).unwrap();
     postgres.migrate().await.unwrap();
-    let name = name.to_owned();
+    let name = name.clone();
     Engine::new(Squares { name }, postgres)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn several_workers_apply_every_result_once() {
-    let name = format!("test-{}", Uuid::new_v4());
+    let name = ProgramName::new(format!("test-{}", Uuid::new_v4())).unwrap();
     for _ in 0..3 {
         let worker = Worker::new(engine(&name).await, Multiply, OPTIONS);
         tokio::spawn(async move { worker.run(std::future::pending()).await });

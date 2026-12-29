@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use crate::{Cmd, Instance};
+use crate::{Cmd, Instance, ProgramName};
 
 /// The pure half of a durable program, in the style of Elm. It does no I/O and reads
 /// no clock: a [`Handler`] performs the commands.
@@ -17,7 +17,7 @@ pub trait Program: Send + Sync + 'static {
 
     /// Separates the instances and tasks of this program from those of others in the
     /// same driver. Renaming a program abandons what it has stored.
-    fn name(&self) -> &str;
+    fn name(&self) -> ProgramName;
 
     /// `(event, state) -> (command, state)`. May run more than once for one event,
     /// when another event changes the state first; only one outcome is stored.

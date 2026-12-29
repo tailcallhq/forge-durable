@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use durable::{
     AttemptUse, ClaimedTask, Cmd, Commit, Driver, Engine, Failure, Handler, Instance, InstanceId,
-    Lease, Memory, OrgId, Outcome, Owner, Program, Snapshot, Task, UserId, Worker, WorkerOptions,
+    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramName, Snapshot, Task, UserId, Worker,
+    WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
@@ -43,8 +44,8 @@ impl Program for Recorder {
     type Event = Event;
     type Command = String;
 
-    fn name(&self) -> &str {
-        "recorder"
+    fn name(&self) -> ProgramName {
+        ProgramName::new("recorder".into()).unwrap()
     }
 
     fn update(&self, event: Event, mut state: Vec<String>) -> (Cmd<String>, Vec<String>) {
@@ -113,28 +114,28 @@ impl Unreliable {
 impl Driver for Unreliable {
     type Error = io::Error;
 
-    async fn load<P: Program>(
+    async fn load<S: 'static>(
         &self,
-        program: &P,
+        program: &ProgramName,
         instance: &Instance,
-    ) -> io::Result<Option<Snapshot<P::State>>> {
+    ) -> io::Result<Option<Snapshot<S>>> {
         Ok(self.up()?.load(program, instance).await.unwrap())
     }
 
-    async fn commit<P: Program>(
+    async fn commit<S: 'static, C: 'static>(
         &self,
-        program: &P,
-        commit: Commit<P::State, P::Command>,
+        program: &ProgramName,
+        commit: Commit<S, C>,
     ) -> io::Result<Outcome> {
         Ok(self.up()?.commit(program, commit).await.unwrap())
     }
 
-    async fn claim<P: Program>(
+    async fn claim<C: 'static>(
         &self,
-        program: &P,
+        program: &ProgramName,
         limit: usize,
         lease: Duration,
-    ) -> io::Result<Vec<ClaimedTask<P::Command>>> {
+    ) -> io::Result<Vec<ClaimedTask<C>>> {
         Ok(self.up()?.claim(program, limit, lease).await.unwrap())
     }
 
@@ -202,7 +203,11 @@ impl Setup {
     /// Whether the queue is empty, also of delayed and leased tasks.
     async fn assert_no_tasks_left(&self) {
         sleep(Duration::from_secs(1_000)).await;
-        let tasks = self.engine.driver().claim(&Recorder, 1, OPTIONS.lease);
+        let name = Recorder.name();
+        let tasks = self
+            .engine
+            .driver()
+            .claim::<String>(&name, 1, OPTIONS.lease);
         assert_eq!(tasks.await.unwrap(), Vec::new());
     }
 }
@@ -404,7 +409,7 @@ impl Program for NewerRecorder {
     type Event = ();
     type Command = u32;
 
-    fn name(&self) -> &str {
+    fn name(&self) -> ProgramName {
         Recorder.name()
     }
 
@@ -426,7 +431,8 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     setup.assert_attempts(&[]);
 
     seconds(OPTIONS.max_backoff.as_secs()).await;
-    let claimed = newer.driver().claim(newer.program(), 1, OPTIONS.lease);
+    let name = newer.program().name();
+    let claimed = newer.driver().claim::<u32>(&name, 1, OPTIONS.lease);
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));

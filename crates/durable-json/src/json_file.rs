@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, Program, Snapshot,
+    AttemptUse, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, ProgramName, Snapshot,
 };
 
 use crate::error::Error;
@@ -40,32 +40,32 @@ impl JsonFile {
 impl Driver for JsonFile {
     type Error = Error;
 
-    async fn load<P: Program>(
+    async fn load<S: 'static>(
         &self,
-        program: &P,
+        program: &ProgramName,
         instance: &Instance,
-    ) -> Result<Option<Snapshot<P::State>>, Error> {
+    ) -> Result<Option<Snapshot<S>>, Error> {
         let tables = file::read(&self.path).await?;
-        Ok(tables.load(program.name(), instance))
+        Ok(tables.load(program, instance))
     }
 
-    async fn commit<P: Program>(
+    async fn commit<S: 'static, C: 'static>(
         &self,
-        program: &P,
-        commit: Commit<P::State, P::Command>,
+        program: &ProgramName,
+        commit: Commit<S, C>,
     ) -> Result<Outcome, Error> {
-        let program = program.name().to_owned();
+        let program = program.clone();
         self.update(move |tables| tables.commit(&program, commit))
             .await
     }
 
-    async fn claim<P: Program>(
+    async fn claim<C: 'static>(
         &self,
-        program: &P,
+        program: &ProgramName,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask<P::Command>>, Error> {
-        let program = program.name().to_owned();
+    ) -> Result<Vec<ClaimedTask<C>>, Error> {
+        let program = program.clone();
         self.update(move |tables| tables.claim(&program, limit, lease))
             .await
     }

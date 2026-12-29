@@ -39,6 +39,7 @@ macro_rules! id {
 id!(OrgId);
 id!(UserId);
 id!(InstanceId);
+id!(ProgramName);
 
 #[cfg(test)]
 mod tests {
@@ -54,6 +55,16 @@ mod tests {
         }
         for id in ["", " ", "a b", "a\n", "a\0", "é", &format!("{longest}a")] {
             assert_eq!(InstanceId::new(id.into()), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_invalid_program_name() {
+        let name = ProgramName::new("guess-number".into()).unwrap();
+        assert_eq!(name.as_str(), "guess-number");
+        let too_long = "a".repeat(ProgramName::MAX_CHARS + 1);
+        for name in ["", "guess number", "guess\n", &too_long] {
+            assert_eq!(ProgramName::new(name.into()), None, "{name:?}");
         }
     }
 }
