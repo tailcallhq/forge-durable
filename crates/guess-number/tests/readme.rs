@@ -7,7 +7,7 @@ fn the_readme_shows_this_example() {
     let readme = include_str!("../../../README.md");
     let sources = [
         include_str!("../src/program.rs"),
-        include_str!("../src/console.rs"),
+        include_str!("../src/handler.rs"),
         include_str!("../src/main.rs"),
     ];
     let blocks: Vec<_> = readme.split("```rust\n").skip(1).collect();

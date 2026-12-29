@@ -85,7 +85,7 @@ impl Program for GuessNumber {
 A handler does the I/O. It performs one command and returns an event:
 
 ```rust
-impl Handler<GuessNumber> for Console {
+impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
 
     async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
@@ -124,7 +124,7 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
-    let worker = Worker::new(engine, Console::new(exit.clone()), OPTIONS);
+    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
     worker.run(exit.notified()).await;
     Ok(())
 }

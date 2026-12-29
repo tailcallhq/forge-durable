@@ -7,12 +7,12 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::program::{Command, Event, GuessNumber};
 
-pub struct Console {
+pub struct GameHandler {
     input: Mutex<Lines<BufReader<Stdin>>>,
     exit: Arc<Notify>,
 }
 
-impl Console {
+impl GameHandler {
     /// Notifies `exit` when the player wants to leave.
     pub fn new(exit: Arc<Notify>) -> Self {
         let input = Mutex::new(BufReader::new(stdin()).lines());
@@ -20,7 +20,7 @@ impl Console {
     }
 }
 
-impl Handler<GuessNumber> for Console {
+impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
 
     async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {

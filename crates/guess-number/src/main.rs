@@ -1,6 +1,6 @@
 //! John De Goes's number guessing game as a durable program. See ../README.md.
 
-mod console;
+mod handler;
 mod program;
 
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -11,7 +11,7 @@ use durable::{Engine, Error, Instance, InstanceId, OrgId, Owner, UserId, Worker,
 use durable_json::JsonFile;
 use tokio::sync::Notify;
 
-use crate::console::Console;
+use crate::handler::GameHandler;
 use crate::program::{Event, GuessNumber};
 
 const OPTIONS: WorkerOptions = WorkerOptions {
@@ -34,7 +34,7 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
-    let worker = Worker::new(engine, Console::new(exit.clone()), OPTIONS);
+    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
     worker.run(exit.notified()).await;
     Ok(())
 }
