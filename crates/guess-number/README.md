@@ -11,5 +11,5 @@ Leave it at any question with Ctrl-C or `kill -9`, and run it again. After about
 | File | What it does |
 | --- | --- |
 | `src/program.rs` | The rules of the game, without any I/O. |
-| `src/console.rs` | Says messages, asks questions and picks numbers. |
+| `src/console.rs` | Says messages, asks questions, picks numbers and exits. |
 | `src/main.rs` | Starts or resumes the game. |

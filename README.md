@@ -66,10 +66,11 @@ impl Program for GuessNumber {
             ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
-                "n" => (Cmd::none(), Game::Over),
+                "n" => (Cmd::run(Command::Exit), Game::Leaving),
                 _ => (ask("Please answer y or n:"), Game::Deciding { name }),
             },
-            (Event::Left, _) => (Cmd::none(), Game::Over),
+            (Event::Left, _) => (Cmd::run(Command::Exit), Game::Leaving),
+            (Event::Exited, Game::Leaving) => (Cmd::none(), Game::Over),
             // Such as a start while a game is running: it goes on where it was.
             (_, game) => (Cmd::none(), game),
         }
@@ -101,13 +102,17 @@ impl Handler<GuessNumber> for Console {
                 }
             }
             Command::PickNumber => Event::Picked(rand::random_range(1..=5)),
+            Command::Exit => {
+                self.exit.notify_one();
+                Event::Exited
+            }
         };
         Ok(Some(event))
     }
 }
 ```
 
-The engine stores the game, here in a JSON file, and the worker runs the commands until the game is over:
+The engine stores the game, here in a JSON file, and the worker runs the commands until the player wants to exit:
 
 ```rust
 #[tokio::main]
@@ -116,15 +121,12 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     tracing_subscriber::fmt().init();
 
     let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
-    let game = game();
-    engine.send(&game, Event::Started).await?;
+    engine.send(&game(), Event::Started).await?;
 
-    let worker = Worker::new(engine.clone(), Console::new(), OPTIONS);
-    let mut result = Ok(());
-    worker
-        .run(async { result = over(&engine, &game).await })
-        .await;
-    result
+    let exit = Arc::new(Notify::new());
+    let worker = Worker::new(engine, Console::new(exit.clone()), OPTIONS);
+    worker.run(exit.notified()).await;
+    Ok(())
 }
 ```
 

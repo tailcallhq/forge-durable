@@ -21,6 +21,7 @@ pub enum Game {
     Deciding {
         name: String,
     },
+    Leaving,
     Over,
 }
 
@@ -31,6 +32,7 @@ pub enum Event {
     Answered(String),
     Picked(u32),
     Left,
+    Exited,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +40,7 @@ pub enum Command {
     Say(String),
     Ask(String),
     PickNumber,
+    Exit,
 }
 
 impl Program for GuessNumber {
@@ -76,10 +79,11 @@ impl Program for GuessNumber {
             ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
-                "n" => (Cmd::none(), Game::Over),
+                "n" => (Cmd::run(Command::Exit), Game::Leaving),
                 _ => (ask("Please answer y or n:"), Game::Deciding { name }),
             },
-            (Event::Left, _) => (Cmd::none(), Game::Over),
+            (Event::Left, _) => (Cmd::run(Command::Exit), Game::Leaving),
+            (Event::Exited, Game::Leaving) => (Cmd::none(), Game::Over),
             // Such as a start while a game is running: it goes on where it was.
             (_, game) => (Cmd::none(), game),
         }
@@ -145,9 +149,19 @@ mod tests {
         let picking = Game::Picking { name: "Ada".into() };
         let pick = Cmd::run(Command::PickNumber);
         assert_eq!(answer("y", deciding()), (pick, picking));
-        assert_eq!(answer("n", deciding()), (Cmd::none(), Game::Over));
+        let exit = Cmd::run(Command::Exit);
+        assert_eq!(answer("n", deciding()), (exit, Game::Leaving));
         let again = ask("Please answer y or n:");
         assert_eq!(answer("maybe", deciding()), (again, deciding()));
+    }
+
+    #[test]
+    fn is_over_once_the_player_has_left() {
+        let exit = Cmd::run(Command::Exit);
+        let left = GuessNumber.update(Event::Left, guessing());
+        assert_eq!(left, (exit, Game::Leaving));
+        let over = GuessNumber.update(Event::Exited, Game::Leaving);
+        assert_eq!(over, (Cmd::none(), Game::Over));
     }
 
     #[test]
