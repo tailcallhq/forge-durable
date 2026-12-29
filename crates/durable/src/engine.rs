@@ -9,7 +9,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Error, Failure, Handler, Instance, Json, Lease,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Error, Failure, Handler, Instance, Lease,
     NewTask, Outcome, Program, RunOptions, Snapshot, Task,
 };
 
@@ -45,7 +45,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
     pub async fn state(&self, instance: &Instance) -> Result<Option<P::State>, Error<D::Error>> {
         let snapshot = self.load(instance).await?;
         snapshot
-            .map(|s| s.state.decode().map_err(Error::Decode))
+            .map(|s| serde_json::from_str(&s.state).map_err(Error::Decode))
             .transpose()
     }
 
@@ -111,7 +111,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
         loop {
             let (base, state) = match self.load(instance).await? {
                 Some(snapshot) => {
-                    let state = snapshot.state.decode().map_err(Error::Decode)?;
+                    let state = serde_json::from_str(&snapshot.state).map_err(Error::Decode)?;
                     (Some(snapshot.version), state)
                 }
                 None => (None, P::State::default()),
@@ -123,7 +123,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
                 .map(|call| {
                     Ok(NewTask {
                         id: Uuid::now_v7(),
-                        command: Json::encode(&call.command).map_err(Error::Encode)?,
+                        command: serde_json::to_string(&call.command).map_err(Error::Encode)?,
                         delay: call.after,
                         max_attempts: call.max_attempts,
                     })
@@ -133,7 +133,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
             let commit = Commit {
                 instance: instance.clone(),
                 base,
-                state: Json::encode(&state).map_err(Error::Encode)?,
+                state: serde_json::to_string(&state).map_err(Error::Encode)?,
                 tasks,
                 cause,
             };
@@ -153,10 +153,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
         }
     }
 
-    async fn load(
-        &self,
-        instance: &Instance,
-    ) -> Result<Option<Snapshot<P::State>>, Error<D::Error>> {
+    async fn load(&self, instance: &Instance) -> Result<Option<Snapshot>, Error<D::Error>> {
         self.driver
             .load(&self.program.id(), instance)
             .await
@@ -196,17 +193,17 @@ impl<P: Program, D: Driver> Engine<P, D> {
         &self,
         handler: &H,
         options: RunOptions,
-        task: &ClaimedTask<P::Command>,
+        task: &ClaimedTask,
         lease_end: Instant,
     ) -> Result<(), Error<D::Error>> {
-        let command = match task.command.decode() {
+        let command = match serde_json::from_str(&task.command) {
             Ok(command) => command,
             // Probably queued by a newer release. This process will not learn to
             // read it, but one of that release can.
             Err(error) => {
                 log_error(task, &error, "left a task for another release");
                 let delay = options.max_backoff;
-                return self.put_back(task, delay, AttemptUse::Unused).await;
+                return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
         let max_attempts = task.max_attempts.unwrap_or(options.max_attempts).get();
@@ -235,12 +232,11 @@ impl<P: Program, D: Driver> Engine<P, D> {
                 log_error(task, &error, "an attempt at a task failed");
                 if task.attempt < max_attempts {
                     let delay = backoff(options, task.attempt);
-                    return self.put_back(task, delay, AttemptUse::Counts).await;
+                    return self.reschedule(task, delay, AttemptUse::Counts).await;
                 }
                 let failure = Failure::Failed(error.to_string());
-                let event = self
-                    .program
-                    .failed(task.command.decode().map_err(Error::Decode)?, failure);
+                let command = serde_json::from_str(&task.command).map_err(Error::Decode)?;
+                let event = self.program.failed(command, failure);
                 self.finish(options, task, Some(event)).await
             }
         }
@@ -252,7 +248,9 @@ impl<P: Program, D: Driver> Engine<P, D> {
         loop {
             sleep(options.lease / 3).await;
             let renewed_at = Instant::now();
-            let renewal = self.driver.renew(lease, options.lease);
+            let renewal = self
+                .driver
+                .reschedule(lease, options.lease, AttemptUse::Counts);
             match timeout_at(lease_end, renewal).await {
                 Ok(Ok(true)) => lease_end = renewed_at + options.lease,
                 Ok(Ok(false)) | Err(_) => return,
@@ -269,7 +267,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
     async fn finish(
         &self,
         options: RunOptions,
-        task: &ClaimedTask<P::Command>,
+        task: &ClaimedTask,
         event: Option<P::Event>,
     ) -> Result<(), Error<D::Error>> {
         let deadline = Instant::now() + options.lease;
@@ -295,14 +293,14 @@ impl<P: Program, D: Driver> Engine<P, D> {
         }
     }
 
-    async fn put_back(
+    async fn reschedule(
         &self,
-        task: &ClaimedTask<P::Command>,
+        task: &ClaimedTask,
         delay: Duration,
         attempt: AttemptUse,
     ) -> Result<(), Error<D::Error>> {
-        let put_back = self.driver.put_back(task.lease(), delay, attempt);
-        put_back.await.map_err(Error::Driver)?;
+        let rescheduled = self.driver.reschedule(task.lease(), delay, attempt);
+        rescheduled.await.map_err(Error::Driver)?;
         Ok(())
     }
 }
@@ -320,6 +318,6 @@ fn log_panic(ended: Result<(), tokio::task::JoinError>) {
     }
 }
 
-fn log_error<C>(task: &ClaimedTask<C>, error: &impl std::error::Error, message: &str) {
+fn log_error(task: &ClaimedTask, error: &impl std::error::Error, message: &str) {
     tracing::warn!(task = %task.id, attempt = task.attempt, ?error, "{message}");
 }

@@ -2,8 +2,8 @@ use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
-    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Json, Lease, OrgId, Outcome,
-    Owner, ProgramId, Snapshot, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, OrgId, Outcome, Owner,
+    ProgramId, Snapshot, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -48,29 +48,25 @@ struct StoredTask {
 }
 
 impl Tables {
-    pub fn load<S>(&self, program: &ProgramId, instance: &Instance) -> Option<Snapshot<S>> {
+    pub fn load(&self, program: &ProgramId, instance: &Instance) -> Option<Snapshot> {
         let key = Key::new(program, instance);
         let stored = self.instances.iter().find(|stored| stored.key == key)?;
         Some(Snapshot {
             version: stored.version,
-            state: Json::from_stored(stored.state.get().to_owned()),
+            state: stored.state.get().to_owned(),
         })
     }
 
     /// Checks everything before it changes anything.
-    pub fn commit<S, C>(
-        &mut self,
-        program: &ProgramId,
-        commit: Commit<S, C>,
-    ) -> Result<Outcome, Error> {
+    pub fn commit(&mut self, program: &ProgramId, commit: Commit) -> Result<Outcome, Error> {
         let key = Key::new(program, &commit.instance);
         let index = self.instances.iter().position(|stored| stored.key == key);
         let stored = index.map(|index| &self.instances[index]);
         match commit.cause {
             Cause::Named(id) if stored.is_some_and(|s| s.event_ids.contains(&id)) => {
-                return Ok(Outcome::Duplicate);
+                return Ok(Outcome::Ignored);
             }
-            Cause::Task(lease) if self.leased(lease).is_none() => return Ok(Outcome::LeaseLost),
+            Cause::Task(lease) if self.leased(lease).is_none() => return Ok(Outcome::Ignored),
             _ => {}
         }
         if stored.map(|stored| stored.version) != commit.base {
@@ -117,12 +113,12 @@ impl Tables {
         Ok(Outcome::Applied)
     }
 
-    pub fn claim<C>(
+    pub fn claim(
         &mut self,
         program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask<C>>, Error> {
+    ) -> Result<Vec<ClaimedTask>, Error> {
         let now = from_now(Duration::ZERO);
         let mut due: Vec<_> = self
             .tasks
@@ -141,7 +137,7 @@ impl Tables {
                         .instance
                         .instance()
                         .ok_or(Error::InvalidStoredTask(task.id))?,
-                    command: Json::from_stored(task.command.get().to_owned()),
+                    command: task.command.get().to_owned(),
                     attempt: task.attempts,
                     max_attempts: task.max_attempts,
                 })
@@ -149,7 +145,7 @@ impl Tables {
             .collect()
     }
 
-    pub fn put_back(&mut self, lease: Lease, delay: Duration, attempt: AttemptUse) -> bool {
+    pub fn reschedule(&mut self, lease: Lease, delay: Duration, attempt: AttemptUse) -> bool {
         let Some(index) = self.leased(lease) else {
             return false;
         };
@@ -194,8 +190,8 @@ impl Key {
     }
 }
 
-fn raw<T>(json: Json<T>) -> Result<Box<RawValue>, Error> {
-    RawValue::from_string(json.into_string()).map_err(Error::NotJson)
+fn raw(json: String) -> Result<Box<RawValue>, Error> {
+    RawValue::from_string(json).map_err(Error::NotJson)
 }
 
 /// By the clock of the system, which goes on while no process runs.

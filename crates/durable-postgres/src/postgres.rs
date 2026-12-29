@@ -6,8 +6,8 @@ use diesel::sql_types::{Array, BigInt, Interval, Nullable, Text, Uuid as UuidSql
 use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Json, Lease, OrgId,
-    Outcome, Owner, ProgramId, Snapshot, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Lease, OrgId, Outcome,
+    Owner, ProgramId, Snapshot, UserId,
 };
 use uuid::Uuid;
 
@@ -60,7 +60,7 @@ struct ClaimedRow {
     max_attempts: Option<i64>,
 }
 
-impl<C> TryFrom<ClaimedRow> for ClaimedTask<C> {
+impl TryFrom<ClaimedRow> for ClaimedTask {
     type Error = Error;
 
     fn try_from(row: ClaimedRow) -> Result<Self, Error> {
@@ -80,7 +80,7 @@ impl<C> TryFrom<ClaimedRow> for ClaimedTask<C> {
         Ok(ClaimedTask {
             id: row.id,
             instance: Instance { owner, id },
-            command: Json::from_stored(row.command),
+            command: row.command,
             attempt: u32::try_from(row.attempts).map_err(|_| invalid())?,
             max_attempts,
         })
@@ -90,11 +90,11 @@ impl<C> TryFrom<ClaimedRow> for ClaimedTask<C> {
 impl Driver for Postgres {
     type Error = Error;
 
-    async fn load<S: 'static>(
+    async fn load(
         &self,
         program: &ProgramId,
         instance: &Instance,
-    ) -> Result<Option<Snapshot<S>>, Error> {
+    ) -> Result<Option<Snapshot>, Error> {
         let (program, org_id, user_id, id) = key(program, instance);
         let query = sql_query(include_str!("../sql/load.sql"))
             .bind::<Text, _>(program)
@@ -107,15 +107,11 @@ impl Driver for Postgres {
             .await?;
         Ok(row.map(|row| Snapshot {
             version: row.version,
-            state: Json::from_stored(row.state),
+            state: row.state,
         }))
     }
 
-    async fn commit<S: 'static, C: 'static>(
-        &self,
-        program: &ProgramId,
-        commit: Commit<S, C>,
-    ) -> Result<Outcome, Error> {
+    async fn commit(&self, program: &ProgramId, commit: Commit) -> Result<Outcome, Error> {
         self.database
             .run(async |c| {
                 c.transaction(async |c| write(c, program, &commit).await)
@@ -124,12 +120,12 @@ impl Driver for Postgres {
             .await
     }
 
-    async fn claim<C: 'static>(
+    async fn claim(
         &self,
         program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask<C>>, Error> {
+    ) -> Result<Vec<ClaimedTask>, Error> {
         let query = sql_query(include_str!("../sql/claim.sql"))
             .bind::<Text, _>(program.as_str())
             .bind::<BigInt, _>(i64::try_from(limit).unwrap_or(i64::MAX))
@@ -138,11 +134,7 @@ impl Driver for Postgres {
         rows.into_iter().map(ClaimedTask::try_from).collect()
     }
 
-    async fn renew(&self, lease: Lease, duration: Duration) -> Result<bool, Error> {
-        self.put_back(lease, duration, AttemptUse::Counts).await
-    }
-
-    async fn put_back(
+    async fn reschedule(
         &self,
         lease: Lease,
         delay: Duration,
@@ -152,7 +144,7 @@ impl Driver for Postgres {
             AttemptUse::Counts => 0_i64,
             AttemptUse::Unused => 1,
         };
-        let query = sql_query(include_str!("../sql/put_back.sql"))
+        let query = sql_query(include_str!("../sql/reschedule.sql"))
             .bind::<UuidSql, _>(lease.task_id)
             .bind::<BigInt, _>(i64::from(lease.attempt))
             .bind::<BigInt, _>(unused)
@@ -180,17 +172,17 @@ fn key<'a>(program: &'a ProgramId, instance: &'a Instance) -> Key<'a> {
 
 /// Checks everything before it writes anything, so the caller can also end the
 /// transaction normally when the commit does not apply.
-async fn write<S, C>(
+async fn write(
     c: &mut AsyncPgConnection,
     program: &ProgramId,
-    commit: &Commit<S, C>,
+    commit: &Commit,
 ) -> QueryResult<Outcome> {
     let key = key(program, &commit.instance);
     match commit.cause {
         Cause::Unnamed => {}
-        Cause::Named(id) if is_known_event(c, key, id).await? => return Ok(Outcome::Duplicate),
+        Cause::Named(id) if is_known_event(c, key, id).await? => return Ok(Outcome::Ignored),
         Cause::Named(_) => {}
-        Cause::Task(lease) if !lock_task(c, lease).await? => return Ok(Outcome::LeaseLost),
+        Cause::Task(lease) if !lock_task(c, lease).await? => return Ok(Outcome::Ignored),
         Cause::Task(_) => {}
     }
     if !write_state(c, key, commit).await? {
@@ -210,10 +202,10 @@ async fn write<S, C>(
 
 /// Whether the instance still had the base version. Its lock on the row makes all
 /// other commits to the instance wait until this one ends.
-async fn write_state<S, C>(
+async fn write_state(
     c: &mut AsyncPgConnection,
     (program, org_id, user_id, id): Key<'_>,
-    commit: &Commit<S, C>,
+    commit: &Commit,
 ) -> QueryResult<bool> {
     let written = match commit.base {
         None => {
@@ -222,7 +214,7 @@ async fn write_state<S, C>(
                 .bind::<Text, _>(org_id)
                 .bind::<Text, _>(user_id)
                 .bind::<Text, _>(id)
-                .bind::<Text, _>(commit.state.as_str())
+                .bind::<Text, _>(&commit.state)
                 .execute(c)
                 .await?
         }
@@ -232,7 +224,7 @@ async fn write_state<S, C>(
                 .bind::<Text, _>(org_id)
                 .bind::<Text, _>(user_id)
                 .bind::<Text, _>(id)
-                .bind::<Text, _>(commit.state.as_str())
+                .bind::<Text, _>(&commit.state)
                 .bind::<BigInt, _>(base)
                 .execute(c)
                 .await?
@@ -292,10 +284,10 @@ async fn remove_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<boo
     Ok(removed > 0)
 }
 
-async fn insert_tasks<S, C>(
+async fn insert_tasks(
     c: &mut AsyncPgConnection,
     (program, org_id, user_id, instance_id): Key<'_>,
-    commit: &Commit<S, C>,
+    commit: &Commit,
 ) -> QueryResult<()> {
     let tasks = &commit.tasks;
     if tasks.is_empty() {
