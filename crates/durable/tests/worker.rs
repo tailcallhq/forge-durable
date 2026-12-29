@@ -10,15 +10,14 @@ use std::time::Duration;
 
 use durable::{
     AttemptUse, ClaimedTask, Cmd, Commit, Driver, Engine, Failure, Handler, Instance, InstanceId,
-    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Snapshot, Task, UserId, Worker,
-    WorkerOptions,
+    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, RunOptions, Snapshot, Task, UserId,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
-const OPTIONS: WorkerOptions = WorkerOptions {
+const OPTIONS: RunOptions = RunOptions {
     concurrency: NonZeroUsize::new(2).unwrap(),
     lease: Duration::from_secs(30),
     poll_interval: Duration::from_secs(1),
@@ -159,14 +158,17 @@ impl Driver for Unreliable {
 
 struct Setup {
     engine: Engine<Recorder, Unreliable>,
+    driver: Unreliable,
     start: Instant,
     attempts: Arc<Mutex<Vec<String>>>,
 }
 
 impl Setup {
     fn new() -> Self {
+        let driver = Unreliable::default();
         Self {
-            engine: Engine::new(Recorder, Unreliable::default()),
+            engine: Engine::new(Recorder, driver.clone()),
+            driver,
             start: Instant::now(),
             attempts: Arc::default(),
         }
@@ -178,8 +180,8 @@ impl Setup {
             start: self.start,
             attempts: self.attempts.clone(),
         };
-        let worker = Worker::new(self.engine.clone(), actor, OPTIONS);
-        tokio::spawn(async move { worker.run(shutdown).await })
+        let engine = self.engine.clone();
+        tokio::spawn(async move { engine.run(actor, OPTIONS, shutdown).await })
     }
 
     async fn start(&self, cmd: Cmd<String>) {
@@ -188,7 +190,7 @@ impl Setup {
     }
 
     fn set_down(&self, down: bool) {
-        self.engine.driver().down.store(down, Ordering::Relaxed);
+        self.driver.down.store(down, Ordering::Relaxed);
     }
 
     async fn assert_state(&self, expected: &[&str]) {
@@ -204,7 +206,7 @@ impl Setup {
     async fn assert_no_tasks_left(&self) {
         sleep(Duration::from_secs(1_000)).await;
         let id = Recorder.id();
-        let tasks = self.engine.driver().claim::<String>(&id, 1, OPTIONS.lease);
+        let tasks = self.driver.claim::<String>(&id, 1, OPTIONS.lease);
         assert_eq!(tasks.await.unwrap(), Vec::new());
     }
 }
@@ -420,7 +422,7 @@ impl Program for NewerRecorder {
 #[tokio::test(start_paused = true)]
 async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     let setup = Setup::new();
-    let newer = Engine::new(NewerRecorder, setup.engine.driver().clone());
+    let newer = Engine::new(NewerRecorder, setup.driver.clone());
     newer.send(&instance(), ()).await.unwrap();
     let older = setup.worker(pending());
     seconds(200).await;
@@ -428,8 +430,8 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     setup.assert_attempts(&[]);
 
     seconds(OPTIONS.max_backoff.as_secs()).await;
-    let id = newer.program().id();
-    let claimed = newer.driver().claim::<u32>(&id, 1, OPTIONS.lease);
+    let id = NewerRecorder.id();
+    let claimed = setup.driver.claim::<u32>(&id, 1, OPTIONS.lease);
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));

@@ -112,20 +112,20 @@ impl Handler<GuessNumber> for GameHandler {
 }
 ```
 
-The engine stores the game, here in a JSON file, and the worker runs the commands until the player wants to exit:
+The engine stores the game, here in a JSON file, and runs the commands until the player wants to exit:
 
 ```rust
 #[tokio::main]
 async fn main() -> Result<(), Error<durable_json::Error>> {
-    // The worker reports problems through `tracing`.
+    // The engine reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
     let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
-    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
-    worker.run(exit.notified()).await;
+    let handler = GameHandler::new(exit.clone());
+    engine.run(handler, OPTIONS, exit.notified()).await;
     Ok(())
 }
 ```

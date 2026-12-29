@@ -1,12 +1,13 @@
 //! A whole program on Postgres, in several workers that share only the database.
 
 use std::convert::Infallible;
+use std::future::pending;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use durable::{
-    Cmd, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId, Task,
-    UserId, Worker, WorkerOptions,
+    Cmd, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId,
+    RunOptions, Task, UserId,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -19,7 +20,7 @@ const LIMITS: Limits = Limits {
     max_connections: 10,
 };
 
-const OPTIONS: WorkerOptions = WorkerOptions {
+const OPTIONS: RunOptions = RunOptions {
     concurrency: NonZeroUsize::new(4).unwrap(),
     lease: Duration::from_millis(500),
     poll_interval: Duration::from_millis(20),
@@ -108,8 +109,8 @@ async fn engine(id: &ProgramId) -> Engine<Squares, Postgres> {
 async fn several_workers_apply_every_result_once() {
     let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
     for _ in 0..3 {
-        let worker = Worker::new(engine(&id).await, Multiply, OPTIONS);
-        tokio::spawn(async move { worker.run(std::future::pending()).await });
+        let engine = engine(&id).await;
+        tokio::spawn(async move { engine.run(Multiply, OPTIONS, pending()).await });
     }
 
     let engine = engine(&id).await;

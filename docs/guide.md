@@ -4,11 +4,11 @@ The [README](../README.md) has an example to start from.
 
 ## How it works
 
-1. `Engine` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
-2. A `Worker` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
+1. `Engine::send` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
+2. `Engine::run` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
 3. The event that the handler returns goes through step 1, and the same commit removes the task. So each result is applied exactly once.
 
-If a process dies, its leases end and other workers take over. Any number of processes can send events and run workers.
+If a process dies, its leases end and others take over. Any number of processes can send events, run commands, or both. One that only sends events, such as an API server, needs no handler.
 
 ## What a program can rely on
 
@@ -23,11 +23,11 @@ Every event rewrites the whole state. Keep large data, such as a transcript, els
 
 A new release must be able to read the states and commands that are stored, so give new fields a default. While a deploy runs, the old release leaves commands that it cannot read to the new one.
 
-Nothing removes instances or the event ids of `send_once` yet. A worker reports problems through `tracing`, so its binary has to install a subscriber.
+Nothing removes instances or the event ids of `send_once` yet. The engine reports problems through `tracing`, so the binary has to install a subscriber.
 
 ## Use it with Postgres
 
-`Postgres` has a connection pool of its own, with the limits that you pass, so a busy worker cannot use up the connections of the rest of your application. The tests run on the latest Postgres. There is no TLS to Postgres: a URL with `sslmode=require` fails to connect.
+`Postgres` has a connection pool of its own, with the limits that you pass, so a busy engine cannot use up the connections of the rest of your application. The tests run on the latest Postgres. There is no TLS to Postgres: a URL with `sslmode=require` fails to connect.
 
 Everything it stores is in the Postgres schema `durable`: the tables `instances`, `events` and `tasks`, and the list of its applied migrations. So it can share a database with your own tables and migrations.
 

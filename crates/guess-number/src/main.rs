@@ -7,14 +7,14 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use durable::{Engine, Error, Instance, InstanceId, OrgId, Owner, UserId, Worker, WorkerOptions};
+use durable::{Engine, Error, Instance, InstanceId, OrgId, Owner, RunOptions, UserId};
 use durable_json::JsonFile;
 use tokio::sync::Notify;
 
 use crate::handler::GameHandler;
 use crate::program::{Event, GuessNumber};
 
-const OPTIONS: WorkerOptions = WorkerOptions {
+const OPTIONS: RunOptions = RunOptions {
     concurrency: NonZeroUsize::MIN,
     // How long it takes to go on after a crash.
     lease: Duration::from_secs(1),
@@ -27,15 +27,15 @@ const OPTIONS: WorkerOptions = WorkerOptions {
 
 #[tokio::main]
 async fn main() -> Result<(), Error<durable_json::Error>> {
-    // The worker reports problems through `tracing`.
+    // The engine reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
     let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
-    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
-    worker.run(exit.notified()).await;
+    let handler = GameHandler::new(exit.clone());
+    engine.run(handler, OPTIONS, exit.notified()).await;
     Ok(())
 }
 

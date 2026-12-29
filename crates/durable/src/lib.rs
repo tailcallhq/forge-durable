@@ -9,7 +9,7 @@ mod instance;
 mod json;
 mod memory;
 mod program;
-mod worker;
+mod run_options;
 
 pub use cmd::*;
 pub use driver::*;
@@ -19,4 +19,4 @@ pub use instance::*;
 pub use json::*;
 pub use memory::*;
 pub use program::*;
-pub use worker::*;
+pub use run_options::*;
