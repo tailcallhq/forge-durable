@@ -1,0 +1,60 @@
+id: short-comments
+language: Rust
+severity: error
+message: This comment is longer than 3 lines.
+note: |
+  Shorten it to 3 lines or fewer, or move the explanation to README.md. Empty
+  comment lines and code examples count too. Do not split one comment with a
+  blank line, and do not use `#[doc = "..."]` to get around the limit.
+utils:
+  comment:
+    any:
+      - kind: line_comment
+      - kind: block_comment
+  outer-doc:
+    kind: line_comment
+    regex: ^///([^/]|$)
+  inner-doc:
+    kind: line_comment
+    regex: ^//!
+rule:
+  any:
+    # A block comment with 3 line breaks.
+    - kind: block_comment
+      regex: (?s)\n.*\n.*\n
+    # The first of 4 neighbouring comments. They can have blank lines between
+    # them, which are not nodes, so the text around them must also have 4 comment
+    # lines in a row. Comments after code do not count as such lines.
+    - matches: comment
+      not:
+        follows:
+          matches: comment
+      precedes:
+        matches: comment
+        precedes:
+          matches: comment
+          precedes:
+            matches: comment
+      inside:
+        regex: (?m)(^[ \t]*(//.*|/\*.*\*/[ \t]*)\n){3}[ \t]*(//|/\*)
+    # Doc comments of one item are one comment, also with blank lines between.
+    - matches: outer-doc
+      not:
+        follows:
+          matches: outer-doc
+      precedes:
+        matches: outer-doc
+        precedes:
+          matches: outer-doc
+          precedes:
+            matches: outer-doc
+    - matches: inner-doc
+      not:
+        follows:
+          matches: inner-doc
+      precedes:
+        matches: inner-doc
+        precedes:
+          matches: inner-doc
+          precedes:
+            matches: inner-doc

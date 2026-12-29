@@ -1,0 +1,27 @@
+id: no-dyn-error
+language: Rust
+severity: error
+message: Do not use `dyn Error`; name the error type.
+note: |
+  A type-erased error hides what went wrong from the compiler. Use a concrete
+  type, or an enum that lists the cases. For a parameter that accepts any error,
+  use `&impl std::error::Error`. Do not hide it behind an alias from a library.
+rule:
+  # The name of the trait, which appears once in each `dyn` type.
+  any:
+    - kind: type_identifier
+    - kind: scoped_type_identifier
+  regex: (^|::)\s*(Std)?Error$
+  inside:
+    any:
+      - &dyn-type
+        any:
+          - kind: dynamic_type
+          # `dyn A + B` is a `bounded_type` that starts with `dyn A`.
+          - kind: bounded_type
+            regex: ^dyn\b
+      # `for<'a> Error` and `(Error)`
+      - any:
+          - kind: higher_ranked_trait_bound
+          - kind: tuple_type
+        inside: *dyn-type

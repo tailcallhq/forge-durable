@@ -1,0 +1,280 @@
+id: lib-only-star-exports
+snapshots:
+  "#[cfg(test)]\nmod tests {}\n":
+    labels:
+    - source: mod tests {}
+      style: primary
+      start: 13
+      end: 25
+    - source: |
+        #[cfg(test)]
+        mod tests {}
+      style: secondary
+      start: 0
+      end: 26
+  "const LIMIT: usize = 1;":
+    labels:
+    - source: "const LIMIT: usize = 1;"
+      style: primary
+      start: 0
+      end: 23
+    - source: "const LIMIT: usize = 1;"
+      style: secondary
+      start: 0
+      end: 23
+  "extern \"C\" { fn run(); }":
+    labels:
+    - source: extern "C" { fn run(); }
+      style: primary
+      start: 0
+      end: 24
+    - source: extern "C" { fn run(); }
+      style: secondary
+      start: 0
+      end: 24
+  extern crate alloc;:
+    labels:
+    - source: extern crate alloc;
+      style: primary
+      start: 0
+      end: 19
+    - source: extern crate alloc;
+      style: secondary
+      start: 0
+      end: 19
+  "impl Item {}":
+    labels:
+    - source: impl Item {}
+      style: primary
+      start: 0
+      end: 12
+    - source: impl Item {}
+      style: secondary
+      start: 0
+      end: 12
+  "item! { a }":
+    labels:
+    - source: item! { a }
+      style: primary
+      start: 0
+      end: 11
+    - source: item! { a }
+      style: secondary
+      start: 0
+      end: 11
+  item!();:
+    labels:
+    - source: item!();
+      style: primary
+      start: 0
+      end: 8
+    - source: item!();
+      style: secondary
+      start: 0
+      end: 8
+  "macro_rules! item { () => {} }":
+    labels:
+    - source: macro_rules! item { () => {} }
+      style: primary
+      start: 0
+      end: 30
+    - source: macro_rules! item { () => {} }
+      style: secondary
+      start: 0
+      end: 30
+  "mod item { pub struct Item; }":
+    labels:
+    - source: mod item { pub struct Item; }
+      style: primary
+      start: 0
+      end: 29
+    - source: mod item { pub struct Item; }
+      style: secondary
+      start: 0
+      end: 29
+  "mod item;\npub use item as thing;\n":
+    labels:
+    - source: pub use item as thing;
+      style: primary
+      start: 10
+      end: 32
+    - source: |
+        mod item;
+        pub use item as thing;
+      style: secondary
+      start: 0
+      end: 33
+  "mod item;\npub use item::Item as Thing;\n":
+    labels:
+    - source: pub use item::Item as Thing;
+      style: primary
+      start: 10
+      end: 38
+    - source: |
+        mod item;
+        pub use item::Item as Thing;
+      style: secondary
+      start: 0
+      end: 39
+  "mod item;\npub use item::Item;\n":
+    labels:
+    - source: pub use item::Item;
+      style: primary
+      start: 10
+      end: 29
+    - source: |
+        mod item;
+        pub use item::Item;
+      style: secondary
+      start: 0
+      end: 30
+  "mod item;\npub use item::inner::*;\n":
+    labels:
+    - source: pub use item::inner::*;
+      style: primary
+      start: 10
+      end: 33
+    - source: |
+        mod item;
+        pub use item::inner::*;
+      style: secondary
+      start: 0
+      end: 34
+  "mod item;\npub use item::{Item, ItemName};\n":
+    labels:
+    - source: pub use item::{Item, ItemName};
+      style: primary
+      start: 10
+      end: 41
+    - source: |
+        mod item;
+        pub use item::{Item, ItemName};
+      style: secondary
+      start: 0
+      end: 42
+  "mod item;\npub use item::{self, *};\n":
+    labels:
+    - source: pub use item::{self, *};
+      style: primary
+      start: 10
+      end: 34
+    - source: |
+        mod item;
+        pub use item::{self, *};
+      style: secondary
+      start: 0
+      end: 35
+  "mod item;\npub(crate) use item::*;\n":
+    labels:
+    - source: pub(crate) use item::*;
+      style: primary
+      start: 10
+      end: 33
+    - source: |
+        mod item;
+        pub(crate) use item::*;
+      style: secondary
+      start: 0
+      end: 34
+  "mod item;\nuse item::*;\n":
+    labels:
+    - source: use item::*;
+      style: primary
+      start: 10
+      end: 22
+    - source: |
+        mod item;
+        use item::*;
+      style: secondary
+      start: 0
+      end: 23
+  "pub enum Error { A }":
+    labels:
+    - source: pub enum Error { A }
+      style: primary
+      start: 0
+      end: 20
+    - source: pub enum Error { A }
+      style: secondary
+      start: 0
+      end: 20
+  "pub fn run() {}":
+    labels:
+    - source: pub fn run() {}
+      style: primary
+      start: 0
+      end: 15
+    - source: pub fn run() {}
+      style: secondary
+      start: 0
+      end: 15
+  pub struct Item;:
+    labels:
+    - source: pub struct Item;
+      style: primary
+      start: 0
+      end: 16
+    - source: pub struct Item;
+      style: secondary
+      start: 0
+      end: 16
+  "pub trait Port {}":
+    labels:
+    - source: pub trait Port {}
+      style: primary
+      start: 0
+      end: 17
+    - source: pub trait Port {}
+      style: secondary
+      start: 0
+      end: 17
+  "pub union Bits { a: u32, b: f32 }":
+    labels:
+    - source: "pub union Bits { a: u32, b: f32 }"
+      style: primary
+      start: 0
+      end: 33
+    - source: "pub union Bits { a: u32, b: f32 }"
+      style: secondary
+      start: 0
+      end: 33
+  "pub use domain::*;":
+    labels:
+    - source: pub use domain::*;
+      style: primary
+      start: 0
+      end: 18
+    - source: pub use domain::*;
+      style: secondary
+      start: 0
+      end: 18
+  "static LIMIT: usize = 1;":
+    labels:
+    - source: "static LIMIT: usize = 1;"
+      style: primary
+      start: 0
+      end: 24
+    - source: "static LIMIT: usize = 1;"
+      style: secondary
+      start: 0
+      end: 24
+  type Id = u64;:
+    labels:
+    - source: type Id = u64;
+      style: primary
+      start: 0
+      end: 14
+    - source: type Id = u64;
+      style: secondary
+      start: 0
+      end: 14
+  "use std::fmt;":
+    labels:
+    - source: use std::fmt;
+      style: primary
+      start: 0
+      end: 13
+    - source: use std::fmt;
+      style: secondary
+      start: 0
+      end: 13

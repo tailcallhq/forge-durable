@@ -1,0 +1,36 @@
+id: no-pub-crate
+valid:
+  - 'pub struct Item { pub id: u64, name: String }'
+  - fn private() {}
+  - pub(super) fn run() {}
+  - pub(self) fn run() {}
+  - pub(in crate::item) fn run() {}
+  - pub(in super::item) fn run() {}
+  - pub use crate::item::Item;
+  - |
+    // pub(crate) in a comment
+    const TEXT: &str = "pub(crate)";
+invalid:
+  - pub(crate) struct Item;
+  - pub(crate) enum Error { A }
+  - pub(crate) fn run() {}
+  - pub(crate) async fn run() {}
+  - pub(crate) trait Port {}
+  - pub(crate) type Id = u64;
+  - 'pub(crate) const LIMIT: usize = 1;'
+  - 'pub(crate) static LIMIT: usize = 1;'
+  - pub(crate) mod item;
+  - pub(crate) use item::Item;
+  - 'pub struct Item { pub(crate) id: u64 }'
+  - pub struct Item(pub(crate) u64);
+  - |
+    impl Item {
+        pub(crate) fn new() -> Self { Self }
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub(crate) fn helper() {}
+    }
+  - pub(in crate) fn run() {}
+  - pub ( crate ) fn run() {}

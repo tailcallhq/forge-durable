@@ -1,0 +1,8 @@
+id: error-impl
+language: Rust
+# `impl std::error::Error for X`, also with a shorter path.
+rule:
+  kind: impl_item
+  has:
+    field: trait
+    regex: (^|::)(Std)?Error$

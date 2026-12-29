@@ -1,0 +1,16 @@
+id: errors-in-error-rs
+language: Rust
+severity: error
+ignores:
+  - "**/error.rs"
+message: Define error types only in a file named `error.rs`.
+note: |
+  Move the type, and any `impl Error` for it, to the `error.rs` of its crate, and
+  re-export it with `pub use` to keep its path. For example, `durable::Error` is
+  defined in `crates/durable/src/error.rs`. A test that needs no error type of its
+  own can use `std::io::Error::other("...")`.
+rule:
+  any:
+    - matches: error-type
+    # Also finds an error type that its name and derives do not give away.
+    - matches: error-impl

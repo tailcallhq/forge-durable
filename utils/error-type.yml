@@ -1,0 +1,23 @@
+id: error-type
+language: Rust
+# An enum or struct that its name or its derives show to be an error.
+rule:
+  all:
+    - any:
+        - kind: enum_item
+        - kind: struct_item
+    - any:
+        - has:
+            field: name
+            regex: Errors?$
+        # It derives an `Error` trait, for example `thiserror::Error`. Other
+        # attributes and comments may stand between the derive and the type.
+        - follows:
+            kind: attribute_item
+            regex: \bderive\s*\([^)]*\b(This)?Error\s*[,)]
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment

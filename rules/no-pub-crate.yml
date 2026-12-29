@@ -1,0 +1,15 @@
+id: no-pub-crate
+language: Rust
+severity: error
+message: Do not use `pub(crate)`.
+note: |
+  Write `pub`, and keep the module private: declare it with `mod x;` and do not
+  re-export the item in `lib.rs`. Then it is still private to the crate. Leave
+  out `pub` if only this module uses it.
+rule:
+  # Matches `pub(crate)` and `pub(in crate)`. In `pub(in crate::x)`, `crate` is
+  # part of a path and not a direct child.
+  kind: visibility_modifier
+  regex: ^pub
+  has:
+    kind: crate

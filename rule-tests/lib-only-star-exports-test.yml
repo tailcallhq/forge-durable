@@ -1,0 +1,74 @@
+id: lib-only-star-exports
+valid:
+  - |
+    //! Crate docs.
+    #![allow(dead_code)]
+
+    // A comment
+    /* Another one */
+    mod error;
+    /// Module docs.
+    #[cfg(unix)]
+    mod item;
+
+    pub use error::*;
+    #[doc(inline)]
+    pub use item::*;
+  # Declared, but not re-exported
+  - mod private;
+  # The rule private-modules reports it
+  - pub mod item;
+  # Re-exported before it is declared
+  - |
+    pub use item::*;
+    mod item;
+invalid:
+  # Named and braced re-exports, and aliases
+  - |
+    mod item;
+    pub use item::Item;
+  - |
+    mod item;
+    pub use item::{Item, ItemName};
+  - |
+    mod item;
+    pub use item::{self, *};
+  - |
+    mod item;
+    pub use item::Item as Thing;
+  - |
+    mod item;
+    pub use item as thing;
+  # Stars of something other than a module of this file
+  - pub use domain::*;
+  - |
+    mod item;
+    pub use item::inner::*;
+  # Private and restricted stars
+  - |
+    mod item;
+    use item::*;
+  - |
+    mod item;
+    pub(crate) use item::*;
+  # A module with a body
+  - mod item { pub struct Item; }
+  - |
+    #[cfg(test)]
+    mod tests {}
+  # Other items
+  - use std::fmt;
+  - extern crate alloc;
+  - pub fn run() {}
+  - pub struct Item;
+  - pub enum Error { A }
+  - pub trait Port {}
+  - impl Item {}
+  - type Id = u64;
+  - 'const LIMIT: usize = 1;'
+  - 'static LIMIT: usize = 1;'
+  - macro_rules! item { () => {} }
+  - item!();
+  - item! { a }
+  - 'pub union Bits { a: u32, b: f32 }'
+  - extern "C" { fn run(); }

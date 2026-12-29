@@ -1,0 +1,57 @@
+id: newtype-private-field
+valid:
+  - struct Name(String);
+  - pub struct Name(String);
+  - 'pub struct Wrapper<R>(R);'
+  - 'pub struct Name(#[source] std::io::Error);'
+  - |
+    pub struct Name(
+        // Not pub: see `new`.
+        String,
+    );
+  - pub struct Unit;
+  - pub struct Empty();
+  # Two or more fields.
+  - pub struct Point(pub u8, pub u8);
+  - pub struct Point(pub u8, u8);
+  - pub struct Point(u8, pub u8,);
+  - 'pub struct Point(#[a] pub u8, /* y */ #[b] pub u8);'
+  # Named fields.
+  - 'pub struct GetItemRequest { pub id: Uuid }'
+  - 'enum Shape { Circle(u8), Square { side: u8 } }'
+  - 'pub fn name(name: String) {}'
+  - |
+    // struct Name(pub String);
+    const TEXT: &str = "struct Name(pub String);";
+invalid:
+  - struct Name(pub String);
+  - pub struct Name(pub String);
+  - pub struct Name(pub String,);
+  - pub struct Name(pub(super) String);
+  - pub struct Name(pub(in crate::item) String);
+  - pub struct Name(pub(crate) String);
+  - 'pub struct Wrapper<R>(pub R);'
+  - 'pub struct Wrapper<R>(pub R) where R: Clone;'
+  - "pub struct Name<'a, const N: usize>(pub &'a [u8; N]);"
+  # One field whose type contains commas or parentheses.
+  - pub struct Pair(pub (u8, u8));
+  - 'pub struct Items(pub HashMap<Uuid, Item>);'
+  - 'pub struct Callback(pub fn(u8, u8) -> u8);'
+  - pub struct Name(pub crate::item::Name);
+  - |
+    #[derive(Debug)]
+    pub struct Name(
+        /// The name.
+        #[serde(rename = "n")]
+        // Trimmed.
+        pub String, /* the only field */
+    );
+  - |
+    fn run() {
+        struct Name(pub String);
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        struct Name(pub String);
+    }

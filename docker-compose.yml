@@ -1,0 +1,19 @@
+# Postgres for the tests. Port 5436 on the host, so it does not clash with a
+# Postgres that already runs on 5432.
+name: forge-durable
+
+services:
+  postgres:
+    image: postgres:latest
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app_test
+    ports:
+      - "127.0.0.1:5436:5432"
+    # Lets `docker compose up --wait` return once Postgres accepts connections.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

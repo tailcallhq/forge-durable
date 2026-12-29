@@ -1,2 +1,134 @@
 # forge-durable
-Durable programs in Rust, in the style of Elm, with a built-in task queue and swappable storage
+
+Durable programs in Rust: state machines whose state and pending work survive a crash or a deploy.
+
+You write a pure function in the style of Elm, `(event, state) -> (command, state)`. The engine stores the state, queues the commands, and retries them until they are done. Storage is swappable: Postgres, a JSON file, or memory for tests.
+
+## Install
+
+```toml
+[dependencies]
+durable = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+
+# Pick a store:
+durable-json = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" }
+durable-postgres = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" }
+```
+
+## Example
+
+John De Goes's number guessing game, as a durable program. The complete code is the crate [`guess-number`](crates/guess-number/README.md):
+
+```bash
+cargo run -p guess-number
+```
+
+Kill it at any question and run it again: it asks the same question, and it still knows your name and the number.
+
+The rules are pure. They decide what happens next:
+
+```rust
+impl Program for GuessNumber {
+    type State = Game;
+    type Event = Event;
+    type Command = Command;
+
+    fn name(&self) -> &str {
+        "guess-number"
+    }
+
+    fn update(&self, event: Event, game: Game) -> (Cmd<Command>, Game) {
+        match (event, game) {
+            (Event::Started, Game::New | Game::Over) => (ask("What is your name?"), Game::Naming),
+            (Event::Answered(name), Game::Naming) => {
+                (Cmd::run(Command::PickNumber), Game::Picking { name })
+            }
+            (Event::Picked(number), Game::Picking { name }) => (
+                ask(format!("Dear {name}, please guess a number from 1 to 5:")),
+                Game::Guessing { name, number },
+            ),
+            (Event::Answered(guess), Game::Guessing { name, number }) => {
+                let result = match guess.parse::<u32>() {
+                    Ok(guess) if number == guess => format!("You guessed right, {name}!"),
+                    Ok(_) => format!("You guessed wrong, {name}! The number was: {number}"),
+                    Err(_) => {
+                        let again = ask("That is not a number. Please guess again:");
+                        return (again, Game::Guessing { name, number });
+                    }
+                };
+                let question = format!("{result}\nDo you want to continue, {name}? (y/n)");
+                (ask(question), Game::Deciding { name })
+            }
+            (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
+                "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
+                "n" => (Cmd::none(), Game::Over),
+                _ => (ask("Please answer y or n:"), Game::Deciding { name }),
+            },
+            (Event::Left, _) => (Cmd::none(), Game::Over),
+            // Such as a start while a game is running: it goes on where it was.
+            (_, game) => (Cmd::none(), game),
+        }
+    }
+
+    fn failed(&self, _: Command, _: Failure) -> Event {
+        Event::Left
+    }
+}
+```
+
+A handler does the I/O. It performs one command and returns an event:
+
+```rust
+impl Handler<GuessNumber> for Console {
+    type Error = io::Error;
+
+    async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
+        let event = match task.command {
+            Command::Ask(question) => {
+                println!("{question}");
+                match self.input.lock().await.next_line().await? {
+                    Some(answer) => Event::Answered(answer.trim().into()),
+                    None => Event::Left,
+                }
+            }
+            Command::PickNumber => Event::Picked(rand::random_range(1..=5)),
+        };
+        Ok(Some(event))
+    }
+}
+```
+
+The engine stores the game, here in a JSON file, and the worker runs the commands until the game is over:
+
+```rust
+#[tokio::main]
+async fn main() -> Result<(), Error<durable_json::Error>> {
+    // The worker reports problems through `tracing`.
+    tracing_subscriber::fmt().init();
+
+    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
+    let game = game();
+    engine.send(&game, Event::Started).await?;
+
+    let worker = Worker::new(engine.clone(), Console::new(), OPTIONS);
+    let mut result = Ok(());
+    worker
+        .run(async { result = over(&engine, &game).await })
+        .await;
+    result
+}
+```
+
+A command can run more than once, for example after a crash, so make its side effects safe to repeat or limit it with `Cmd::max_attempts(1)`.
+
+## Stores
+
+| Crate | Store | Use it for |
+| --- | --- | --- |
+| `durable-postgres` | `Postgres` | Services. |
+| `durable-json` | `JsonFile` | Examples, tools and development, on one machine. |
+| `durable` | `Memory` | Tests. |
+
+The [guide](docs/guide.md) covers the guarantees, each store, writing another one, and development.

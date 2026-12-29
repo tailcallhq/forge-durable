@@ -1,0 +1,18 @@
+id: private-modules
+language: Rust
+severity: error
+message: Do not make the module `$NAME` visible from outside.
+note: |
+  Declare it as `mod x;`, and re-export what callers need with
+  `pub use x::*;`. Then callers do not depend on the module structure: they
+  write `durable::Cmd`, not `durable::cmd::Cmd`.
+rule:
+  # `pub mod`, `pub(super) mod`, `pub(in path) mod` and `pub(crate) mod`, with or
+  # without a body.
+  kind: mod_item
+  all:
+    - has:
+        kind: visibility_modifier
+    - has:
+        field: name
+        pattern: $NAME

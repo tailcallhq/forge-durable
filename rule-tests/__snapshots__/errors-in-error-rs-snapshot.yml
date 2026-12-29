@@ -1,0 +1,80 @@
+id: errors-in-error-rs
+snapshots:
+  "#[cfg(test)]\nmod tests {\n    #[derive(Debug, thiserror::Error)]\n    struct StoreFailed;\n}\n":
+    labels:
+    - source: struct StoreFailed;
+      style: primary
+      start: 68
+      end: 87
+  "#[cfg_attr(feature = \"std\", derive(Debug, thiserror::Error))]\nstruct InvalidName;\n":
+    labels:
+    - source: struct InvalidName;
+      style: primary
+      start: 62
+      end: 81
+  "#[derive(Debug)]\n#[derive(ThisError)]\n/// Why the name is not valid.\n// A comment\n#[error(\"invalid\")]\npub struct InvalidName<T> { value: T }\n":
+    labels:
+    - source: "pub struct InvalidName<T> { value: T }"
+      style: primary
+      start: 102
+      end: 140
+  "#[derive(Debug, Error, Clone)]\nstruct InvalidName(String);\n":
+    labels:
+    - source: struct InvalidName(String);
+      style: primary
+      start: 31
+      end: 58
+  "#[derive(Debug, thiserror::Error)]\npub struct InvalidName;\n":
+    labels:
+    - source: pub struct InvalidName;
+      style: primary
+      start: 35
+      end: 58
+  "#[derive(thiserror::Error, Debug)]\nenum InvalidName { A }\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 35
+      end: 57
+  "enum Error { A }":
+    labels:
+    - source: enum Error { A }
+      style: primary
+      start: 0
+      end: 16
+  "fn test() {\n    #[derive(Debug, thiserror::Error)]\n    struct StoreFailed;\n}\n":
+    labels:
+    - source: struct StoreFailed;
+      style: primary
+      start: 55
+      end: 74
+  "impl<T: Debug> Error for InvalidName<T> {}":
+    labels:
+    - source: "impl<T: Debug> Error for InvalidName<T> {}"
+      style: primary
+      start: 0
+      end: 42
+  pub struct ParseError;:
+    labels:
+    - source: pub struct ParseError;
+      style: primary
+      start: 0
+      end: 22
+  struct Error;:
+    labels:
+    - source: struct Error;
+      style: primary
+      start: 0
+      end: 13
+  "struct InvalidName;\nimpl std::error::Error for InvalidName {}\n":
+    labels:
+    - source: impl std::error::Error for InvalidName {}
+      style: primary
+      start: 20
+      end: 61
+  struct ParseErrors(Vec<String>);:
+    labels:
+    - source: struct ParseErrors(Vec<String>);
+      style: primary
+      start: 0
+      end: 32
