@@ -23,7 +23,7 @@ const LONG: Duration = Duration::from_secs(600);
 
 async fn postgres() -> Postgres {
     let url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see README.md");
+        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
     let postgres = Postgres::new(&url, LIMITS).unwrap();
     postgres.migrate().await.unwrap();
     postgres

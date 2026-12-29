@@ -1,5 +1,5 @@
 //! Runs durable programs: state machines whose state and pending work survive a
-//! crash. Knows no database: see README.md.
+//! crash. Knows no database: see docs/guide.md.
 
 mod backend;
 mod cmd;

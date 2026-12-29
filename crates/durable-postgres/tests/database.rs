@@ -18,7 +18,7 @@ const LIMITS: Limits = Limits {
 
 fn url() -> String {
     std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see README.md")
+        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md")
 }
 
 async fn claim(postgres: &Postgres) -> Result<(), Error> {

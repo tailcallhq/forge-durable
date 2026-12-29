@@ -97,7 +97,7 @@ impl Handler<Squares> for Multiply {
 
 async fn engine(name: &str) -> Engine<Squares, Postgres> {
     let url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see README.md");
+        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
     let postgres = Postgres::new(&url, LIMITS).unwrap();
     postgres.migrate().await.unwrap();
     let name = name.to_owned();
