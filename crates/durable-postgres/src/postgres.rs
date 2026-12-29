@@ -1,12 +1,9 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use diesel::dsl::{exists, now, select};
 use diesel::pg::data_types::PgInterval;
-use diesel::sql_types::{BigInt, Interval, Text, Timestamptz};
-use diesel::{
-    ExpressionMethods, IntoSql, OptionalExtension, QueryDsl, QueryResult, QueryableByName,
-};
+use diesel::sql_types::{Array, BigInt, Interval, Nullable, Text, Uuid as UuidSql};
+use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Json, Lease, OrgId,
@@ -16,25 +13,6 @@ use uuid::Uuid;
 
 use crate::database::{Database, Limits};
 use crate::error::{Error, InvalidDatabaseUrl};
-use crate::schema::{events, instances, tasks};
-
-/// Materialized, so that Postgres runs the subquery only once: a plan that repeats it
-/// would claim more than the limit.
-const CLAIM: &str = "
-    WITH due AS MATERIALIZED (
-        SELECT id, due_at FROM durable.tasks
-        WHERE program = $1 AND due_at <= now()
-        ORDER BY due_at, id
-        LIMIT $2
-        FOR UPDATE SKIP LOCKED
-    ), claimed AS (
-        UPDATE durable.tasks AS task
-        SET attempts = task.attempts + 1, due_at = now() + $3
-        FROM due WHERE task.id = due.id
-        RETURNING task.id, task.org_id, task.user_id, task.instance_id, task.command,
-            task.attempts, task.max_attempts, due.due_at
-    )
-    SELECT * FROM claimed ORDER BY due_at, id";
 
 /// A [`Driver`] with a connection pool of its own, which its clones share.
 #[derive(Clone)]
@@ -57,14 +35,28 @@ impl Postgres {
 }
 
 #[derive(QueryableByName)]
-#[diesel(table_name = tasks)]
+struct InstanceRow {
+    #[diesel(sql_type = BigInt)]
+    version: i64,
+    #[diesel(sql_type = Text)]
+    state: String,
+}
+
+#[derive(QueryableByName)]
 struct ClaimedRow {
+    #[diesel(sql_type = UuidSql)]
     id: Uuid,
+    #[diesel(sql_type = Text)]
     org_id: String,
+    #[diesel(sql_type = Text)]
     user_id: String,
+    #[diesel(sql_type = Text)]
     instance_id: String,
+    #[diesel(sql_type = Text)]
     command: String,
+    #[diesel(sql_type = BigInt)]
     attempts: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
     max_attempts: Option<i64>,
 }
 
@@ -103,16 +95,19 @@ impl Driver for Postgres {
         program: &P,
         instance: &Instance,
     ) -> Result<Option<Snapshot<P::State>>, Error> {
-        let query = instances::table
-            .find(key(program.name(), instance))
-            .select((instances::version, instances::state));
-        let row: Option<(i64, String)> = self
+        let (program, org_id, user_id, id) = key(program.name(), instance);
+        let query = sql_query(include_str!("../sql/load.sql"))
+            .bind::<Text, _>(program)
+            .bind::<Text, _>(org_id)
+            .bind::<Text, _>(user_id)
+            .bind::<Text, _>(id);
+        let row: Option<InstanceRow> = self
             .database
-            .run(async |c| query.first(c).await.optional())
+            .run(async |c| query.get_result(c).await.optional())
             .await?;
-        Ok(row.map(|(version, state)| Snapshot {
-            version,
-            state: Json::from_stored(state),
+        Ok(row.map(|row| Snapshot {
+            version: row.version,
+            state: Json::from_stored(row.state),
         }))
     }
 
@@ -135,7 +130,7 @@ impl Driver for Postgres {
         limit: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask<P::Command>>, Error> {
-        let query = diesel::sql_query(CLAIM)
+        let query = sql_query(include_str!("../sql/claim.sql"))
             .bind::<Text, _>(program.name())
             .bind::<BigInt, _>(i64::try_from(limit).unwrap_or(i64::MAX))
             .bind::<Interval, _>(interval(lease));
@@ -157,14 +152,11 @@ impl Driver for Postgres {
             AttemptUse::Counts => 0_i64,
             AttemptUse::Unused => 1,
         };
-        let due_at = now.into_sql::<Timestamptz>() + interval(delay).into_sql::<Interval>();
-        let query = diesel::update(tasks::table)
-            .filter(tasks::id.eq(lease.task_id))
-            .filter(tasks::attempts.eq(i64::from(lease.attempt)))
-            .set((
-                tasks::attempts.eq(tasks::attempts - unused),
-                tasks::due_at.eq(due_at),
-            ));
+        let query = sql_query(include_str!("../sql/put_back.sql"))
+            .bind::<UuidSql, _>(lease.task_id)
+            .bind::<BigInt, _>(i64::from(lease.attempt))
+            .bind::<BigInt, _>(unused)
+            .bind::<Interval, _>(interval(delay));
         let updated = self.database.run(async |c| query.execute(c).await).await?;
         Ok(updated > 0)
     }
@@ -220,32 +212,28 @@ async fn write<S, C>(
 /// other commits to the instance wait until this one ends.
 async fn write_state<S, C>(
     c: &mut AsyncPgConnection,
-    key @ (program, org_id, user_id, id): Key<'_>,
+    (program, org_id, user_id, id): Key<'_>,
     commit: &Commit<S, C>,
 ) -> QueryResult<bool> {
     let written = match commit.base {
         None => {
-            diesel::insert_into(instances::table)
-                .values((
-                    instances::program.eq(program),
-                    instances::org_id.eq(org_id),
-                    instances::user_id.eq(user_id),
-                    instances::id.eq(id),
-                    instances::version.eq(1_i64),
-                    instances::state.eq(commit.state.as_str()),
-                ))
-                .on_conflict_do_nothing()
+            sql_query(include_str!("../sql/insert_instance.sql"))
+                .bind::<Text, _>(program)
+                .bind::<Text, _>(org_id)
+                .bind::<Text, _>(user_id)
+                .bind::<Text, _>(id)
+                .bind::<Text, _>(commit.state.as_str())
                 .execute(c)
                 .await?
         }
         Some(base) => {
-            diesel::update(instances::table.find(key))
-                .filter(instances::version.eq(base))
-                .set((
-                    instances::version.eq(base + 1),
-                    instances::state.eq(commit.state.as_str()),
-                    instances::updated_at.eq(now),
-                ))
+            sql_query(include_str!("../sql/update_instance.sql"))
+                .bind::<Text, _>(program)
+                .bind::<Text, _>(org_id)
+                .bind::<Text, _>(user_id)
+                .bind::<Text, _>(id)
+                .bind::<Text, _>(commit.state.as_str())
+                .bind::<BigInt, _>(base)
                 .execute(c)
                 .await?
         }
@@ -258,8 +246,15 @@ async fn is_known_event(
     (program, org_id, user_id, instance_id): Key<'_>,
     id: Uuid,
 ) -> QueryResult<bool> {
-    let event = events::table.find((program, org_id, user_id, instance_id, id));
-    select(exists(event)).get_result(c).await
+    let found = sql_query(include_str!("../sql/find_event.sql"))
+        .bind::<Text, _>(program)
+        .bind::<Text, _>(org_id)
+        .bind::<Text, _>(user_id)
+        .bind::<Text, _>(instance_id)
+        .bind::<UuidSql, _>(id)
+        .execute(c)
+        .await?;
+    Ok(found > 0)
 }
 
 async fn insert_event(
@@ -267,14 +262,12 @@ async fn insert_event(
     (program, org_id, user_id, instance_id): Key<'_>,
     id: Uuid,
 ) -> QueryResult<()> {
-    diesel::insert_into(events::table)
-        .values((
-            events::program.eq(program),
-            events::org_id.eq(org_id),
-            events::user_id.eq(user_id),
-            events::instance_id.eq(instance_id),
-            events::id.eq(id),
-        ))
+    sql_query(include_str!("../sql/insert_event.sql"))
+        .bind::<Text, _>(program)
+        .bind::<Text, _>(org_id)
+        .bind::<Text, _>(user_id)
+        .bind::<Text, _>(instance_id)
+        .bind::<UuidSql, _>(id)
         .execute(c)
         .await?;
     Ok(())
@@ -282,20 +275,18 @@ async fn insert_event(
 
 /// Whether the lease is still held. Until the transaction ends, no one can claim it.
 async fn lock_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<bool> {
-    let task: Option<Uuid> = tasks::table
-        .find(lease.task_id)
-        .filter(tasks::attempts.eq(i64::from(lease.attempt)))
-        .select(tasks::id)
-        .for_update()
-        .first(c)
-        .await
-        .optional()?;
-    Ok(task.is_some())
+    let locked = sql_query(include_str!("../sql/lock_task.sql"))
+        .bind::<UuidSql, _>(lease.task_id)
+        .bind::<BigInt, _>(i64::from(lease.attempt))
+        .execute(c)
+        .await?;
+    Ok(locked > 0)
 }
 
 async fn remove_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<bool> {
-    let removed = diesel::delete(tasks::table.find(lease.task_id))
-        .filter(tasks::attempts.eq(i64::from(lease.attempt)))
+    let removed = sql_query(include_str!("../sql/remove_task.sql"))
+        .bind::<UuidSql, _>(lease.task_id)
+        .bind::<BigInt, _>(i64::from(lease.attempt))
         .execute(c)
         .await?;
     Ok(removed > 0)
@@ -306,24 +297,28 @@ async fn insert_tasks<S, C>(
     (program, org_id, user_id, instance_id): Key<'_>,
     commit: &Commit<S, C>,
 ) -> QueryResult<()> {
-    // One statement per task: a single one would limit how many a commit can have,
-    // as Postgres takes at most 65535 parameters.
-    for task in &commit.tasks {
-        let due_at = now.into_sql::<Timestamptz>() + interval(task.delay).into_sql::<Interval>();
-        diesel::insert_into(tasks::table)
-            .values((
-                tasks::id.eq(task.id),
-                tasks::program.eq(program),
-                tasks::org_id.eq(org_id),
-                tasks::user_id.eq(user_id),
-                tasks::instance_id.eq(instance_id),
-                tasks::command.eq(task.command.as_str()),
-                tasks::max_attempts.eq(task.max_attempts.map(|max| i64::from(max.get()))),
-                tasks::due_at.eq(due_at),
-            ))
-            .execute(c)
-            .await?;
+    let tasks = &commit.tasks;
+    if tasks.is_empty() {
+        return Ok(());
     }
+    let ids: Vec<_> = tasks.iter().map(|task| task.id).collect();
+    let commands: Vec<_> = tasks.iter().map(|task| task.command.as_str()).collect();
+    let max_attempts = tasks.iter().map(|task| task.max_attempts);
+    let max_attempts: Vec<_> = max_attempts
+        .map(|max| max.map(|max| i64::from(max.get())))
+        .collect();
+    let delays: Vec<_> = tasks.iter().map(|task| interval(task.delay)).collect();
+    sql_query(include_str!("../sql/insert_tasks.sql"))
+        .bind::<Text, _>(program)
+        .bind::<Text, _>(org_id)
+        .bind::<Text, _>(user_id)
+        .bind::<Text, _>(instance_id)
+        .bind::<Array<UuidSql>, _>(ids)
+        .bind::<Array<Text>, _>(commands)
+        .bind::<Array<Nullable<BigInt>>, _>(max_attempts)
+        .bind::<Array<Interval>, _>(delays)
+        .execute(c)
+        .await?;
     Ok(())
 }
 

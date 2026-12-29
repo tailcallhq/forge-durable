@@ -1,0 +1,29 @@
+id: sql-files
+language: Rust
+severity: error
+message: Write this SQL in a `.sql` file.
+note: |
+  Put the statement in `sql/<name>.sql` of the crate and run it with
+  `sql_query(include_str!("../sql/<name>.sql"))`. Then the file shows exactly
+  what Postgres runs. Do not build queries with Diesel's query builder, which
+  needs `table!`. Tests may have SQL in their code.
+rule:
+  any:
+    - kind: macro_invocation
+      has: { field: macro, regex: '(^|::)table$' }
+    - kind: call_expression
+      all:
+        - has: { field: function, regex: '(^|::|\.)(sql_query|batch_execute|sql(::<[\s\S]*>)?)$' }
+        - not:
+            has:
+              field: arguments
+              has:
+                kind: macro_invocation
+                has: { field: macro, regex: '^include_str$' }
+  not:
+    inside:
+      stopBy: end
+      kind: mod_item
+      has: { field: name, regex: '^tests$' }
+ignores:
+  - '**/tests/**'

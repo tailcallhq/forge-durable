@@ -1,0 +1,92 @@
+id: sql-files
+snapshots:
+  "diesel::table! { items (id) { id -> Uuid, } }":
+    labels:
+    - source: diesel::table! { items (id) { id -> Uuid, } }
+      style: primary
+      start: 0
+      end: 45
+    - source: diesel::table
+      style: secondary
+      start: 0
+      end: 13
+  "fn f() { c.batch_execute(\"SELECT 1\"); }":
+    labels:
+    - source: c.batch_execute("SELECT 1")
+      style: primary
+      start: 9
+      end: 36
+    - source: c.batch_execute
+      style: secondary
+      start: 9
+      end: 24
+  "fn f() { diesel::dsl::sql(\"a = b\"); }":
+    labels:
+    - source: diesel::dsl::sql("a = b")
+      style: primary
+      start: 9
+      end: 34
+    - source: diesel::dsl::sql
+      style: secondary
+      start: 9
+      end: 25
+  "fn f() { diesel::sql_query(\"DELETE FROM items WHERE id = $1\").bind::<Uuid, _>(id); }":
+    labels:
+    - source: diesel::sql_query("DELETE FROM items WHERE id = $1")
+      style: primary
+      start: 9
+      end: 61
+    - source: diesel::sql_query
+      style: secondary
+      start: 9
+      end: 26
+  "fn f() { query.filter(sql::<Bool>(\"a = b\")); }":
+    labels:
+    - source: sql::<Bool>("a = b")
+      style: primary
+      start: 22
+      end: 42
+    - source: sql::<Bool>
+      style: secondary
+      start: 22
+      end: 33
+  "fn f() { sql_query(\"SELECT 1\"); }":
+    labels:
+    - source: sql_query("SELECT 1")
+      style: primary
+      start: 9
+      end: 30
+    - source: sql_query
+      style: secondary
+      start: 9
+      end: 18
+  "fn f() { sql_query(QUERY); }":
+    labels:
+    - source: sql_query(QUERY)
+      style: primary
+      start: 9
+      end: 25
+    - source: sql_query
+      style: secondary
+      start: 9
+      end: 18
+  "fn f() { sql_query(format!(\"SELECT {columns} FROM items\")); }":
+    labels:
+    - source: sql_query(format!("SELECT {columns} FROM items"))
+      style: primary
+      start: 9
+      end: 58
+    - source: sql_query
+      style: secondary
+      start: 9
+      end: 18
+  "table! { items (id) { id -> Uuid, } }":
+    labels:
+    - source: table! { items (id) { id -> Uuid, } }
+      style: primary
+      start: 0
+      end: 37
+    - source: table
+      style: secondary
+      start: 0
+      end: 5

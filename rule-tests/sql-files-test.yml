@@ -1,0 +1,21 @@
+id: sql-files
+valid:
+  - fn f() { sql_query(include_str!("../sql/find.sql")).bind::<Uuid, _>(id); }
+  - fn f() { diesel::sql_query(include_str!("../sql/find.sql")); }
+  - fn f() { c.batch_execute(include_str!("../sql/setup.sql")); }
+  - fn f() { mysql("SELECT 1"); }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn f() { diesel::sql_query("SELECT pg_sleep(10)"); }
+    }
+invalid:
+  - fn f() { sql_query("SELECT 1"); }
+  - fn f() { diesel::sql_query("DELETE FROM items WHERE id = $1").bind::<Uuid, _>(id); }
+  - fn f() { sql_query(QUERY); }
+  - fn f() { sql_query(format!("SELECT {columns} FROM items")); }
+  - fn f() { c.batch_execute("SELECT 1"); }
+  - fn f() { query.filter(sql::<Bool>("a = b")); }
+  - fn f() { diesel::dsl::sql("a = b"); }
+  - 'diesel::table! { items (id) { id -> Uuid, } }'
+  - 'table! { items (id) { id -> Uuid, } }'
