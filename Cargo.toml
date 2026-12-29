@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/*"]
+members = [
+    "crates/*",
+    "examples/signup/app",
+    "examples/signup/handler",
+    "examples/signup/program",
+]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +14,9 @@ publish = false
 
 [workspace.dependencies]
 durable = { path = "crates/durable" }
+durable-postgres = { path = "crates/durable-postgres" }
+signup = { path = "examples/signup/program" }
+signup-handler = { path = "examples/signup/handler" }
 
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 # `postgres_backend` is Diesel's Postgres SQL dialect without libpq; the
@@ -24,4 +32,5 @@ thiserror = "2.0"
 tokio = { version = "1.0", features = ["macros", "rt", "sync", "time"] }
 tokio-postgres = "0.7"
 tracing = "0.1"
+tracing-subscriber = "0.3"
 uuid = "1.0"

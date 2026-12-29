@@ -145,4 +145,6 @@ let engine = Engine::new(Orders, postgres);
 
 A command can run more than once, for example after a crash, so make its side effects safe to repeat or limit it with `Cmd::max_attempts(1)`.
 
+For a whole application, see the [sign-up example](examples/signup/README.md): three crates, with timers, retries and several workers on Postgres.
+
 The [guide](docs/guide.md) covers the guarantees, Postgres, writing another backend, and development.

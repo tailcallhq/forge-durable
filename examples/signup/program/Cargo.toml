@@ -1,0 +1,12 @@
+[package]
+name = "signup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+durable.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
