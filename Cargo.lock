@@ -366,6 +366,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "durable-json"
+version = "0.1.0"
+dependencies = [
+ "durable",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "durable-postgres"
 version = "0.1.0"
 dependencies = [
@@ -374,8 +388,10 @@ dependencies = [
  "diesel-async",
  "diesel_migrations",
  "durable",
+ "durable-json",
  "pretty_assertions",
  "serde",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-postgres",
@@ -409,6 +425,12 @@ name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
+
+[[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fnv"
@@ -619,6 +641,12 @@ checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lock_api"
@@ -891,6 +919,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix"
+version = "1.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1014,31 +1055,12 @@ name = "signup"
 version = "0.1.0"
 dependencies = [
  "durable",
+ "durable-json",
  "pretty_assertions",
  "serde",
-]
-
-[[package]]
-name = "signup-app"
-version = "0.1.0"
-dependencies = [
- "durable",
- "durable-postgres",
- "signup",
- "signup-handler",
  "thiserror",
  "tokio",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "signup-handler"
-version = "0.1.0"
-dependencies = [
- "durable",
- "pretty_assertions",
- "signup",
- "tokio",
  "uuid",
 ]
 
@@ -1125,6 +1147,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom",
+ "once_cell",
+ "rustix",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1364,6 +1399,7 @@ checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

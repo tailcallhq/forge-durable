@@ -16,7 +16,9 @@ tokio-postgres.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+durable-json.workspace = true
 pretty_assertions.workspace = true
 serde.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 uuid = { workspace = true, features = ["v4"] }

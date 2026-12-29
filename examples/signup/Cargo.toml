@@ -1,12 +1,16 @@
 [package]
-name = "signup-handler"
+name = "signup"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
 durable.workspace = true
-signup.workspace = true
+durable-json.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

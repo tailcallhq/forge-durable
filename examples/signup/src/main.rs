@@ -1,33 +1,31 @@
-//! Wires the program, its handler and Postgres together. See ../README.md.
+//! Asks new users to confirm their email address. See ../README.md.
 
-mod console;
 mod error;
+mod handler;
+mod mailer;
+mod program;
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use durable::{Engine, Instance, InstanceId, OrgId, Owner, UserId, Worker, WorkerOptions};
-use durable_postgres::{Limits, Postgres};
-use signup::{Event, Signups};
-use signup_handler::SignupHandler;
+use durable_json::JsonFile;
 
-use crate::console::Console;
 use crate::error::Error;
+use crate::handler::SignupHandler;
+use crate::mailer::Console;
+use crate::program::{Event, Signups};
 
-const USAGE: &str =
-    "usage: signup-app migrate | worker | request EMAIL | confirm EMAIL | show EMAIL";
+const USAGE: &str = "usage: signup worker | request EMAIL | confirm EMAIL | show EMAIL";
+
+/// In the current directory.
+const FILE: &str = "signups.json";
 
 /// Short, so that you can watch it. A real service would wait for days.
 const SIGNUPS: Signups = Signups {
     remind_after: Duration::from_secs(20),
     expire_after: Duration::from_secs(60),
-};
-
-const LIMITS: Limits = Limits {
-    operation_timeout: Duration::from_secs(5),
-    connection_timeout: Duration::from_secs(5),
-    max_connections: 5,
 };
 
 const OPTIONS: WorkerOptions = WorkerOptions {
@@ -44,53 +42,48 @@ async fn main() -> Result<ExitCode, Error> {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
+    let engine = Engine::new(SIGNUPS, JsonFile::new(FILE));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args[..] {
-        ["migrate"] => {
-            let applied = postgres()?.migrate().await.map_err(Error::Migration)?;
-            println!("applied {} migrations", applied.len());
-        }
+    let email = match args[..] {
         ["worker"] => {
-            let worker = Worker::new(engine()?, SignupHandler::new(Console), OPTIONS);
-            println!("working until Ctrl-C");
-            worker.run(interrupted()).await;
+            work(engine).await;
+            return Ok(ExitCode::SUCCESS);
         }
         ["request", email] => {
             let requested = Event::Requested {
                 email: email.into(),
             };
-            engine()?.send(&instance(email)?, requested).await?;
-            show(email).await?;
+            engine.send(&instance(email)?, requested).await?;
+            email
         }
         ["confirm", email] => {
-            engine()?.send(&instance(email)?, Event::Confirmed).await?;
-            show(email).await?;
+            engine.send(&instance(email)?, Event::Confirmed).await?;
+            email
         }
-        ["show", email] => show(email).await?,
+        ["show", email] => email,
         _ => {
             eprintln!("{USAGE}");
             return Ok(ExitCode::from(2));
         }
+    };
+    match engine.state(&instance(email)?).await? {
+        Some(signup) => println!("{signup:?}"),
+        None => println!("no sign-up for {email}"),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-async fn show(email: &str) -> Result<(), Error> {
-    match engine()?.state(&instance(email)?).await? {
-        Some(signup) => println!("{signup:?}"),
-        None => println!("no sign-up for {email}"),
-    }
-    Ok(())
+async fn work(engine: Engine<Signups, JsonFile>) {
+    let worker = Worker::new(engine, SignupHandler::new(Console), OPTIONS);
+    println!("working until Ctrl-C");
+    worker.run(interrupted()).await;
 }
 
-fn postgres() -> Result<Postgres, Error> {
-    let url = std::env::var("DATABASE_URL").map_err(Error::MissingDatabaseUrl)?;
-    Ok(Postgres::new(&url, LIMITS)?)
-}
-
-fn engine() -> Result<Engine<Signups, Postgres>, Error> {
-    Ok(Engine::new(SIGNUPS, postgres()?))
+async fn interrupted() {
+    tokio::signal::ctrl_c()
+        .await
+        .expect("the process can listen for Ctrl-C");
 }
 
 /// One sign-up per address. A service with several customers would use the Org and user
@@ -102,10 +95,4 @@ fn instance(email: &str) -> Result<Instance, Error> {
     };
     let id = InstanceId::new(email.into()).ok_or(Error::InvalidEmail)?;
     Ok(Instance { owner, id })
-}
-
-async fn interrupted() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("the process can listen for Ctrl-C");
 }

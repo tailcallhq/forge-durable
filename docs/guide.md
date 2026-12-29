@@ -33,6 +33,14 @@ Everything it stores is in the Postgres schema `durable`: the tables `instances`
 
 `Postgres::migrate` creates and updates all of this. Run it before a new release starts. The first run creates the schema, so its user needs the `CREATE` privilege on the database.
 
+## Use it with a JSON file
+
+`JsonFile::new("store.json")` needs no setup. It creates the file with the first change, and two files beside it that end in `.lock` and `.new`. States and commands are in it as plain JSON, so you can read them.
+
+A change survives a crash: it writes a new file and then swaps the two. Several processes can share the file, because each change takes a lock. That lock may not work on a network drive, so keep the file on a local disk.
+
+Every change rewrites the whole file, so it gets slower as the file grows. Use Postgres for a service.
+
 ## Use another backend
 
 Implement `durable::Backend`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every backend. `durable::Memory` is one for tests, and follows Tokio's paused clock.

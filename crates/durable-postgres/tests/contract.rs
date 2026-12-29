@@ -8,6 +8,7 @@ use durable::{
     AttemptUse, Backend, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, Memory, NewTask,
     OrgId, Outcome, Owner, Snapshot, UserId,
 };
+use durable_json::JsonFile;
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::{assert_eq, assert_ne};
 use uuid::Uuid;
@@ -29,7 +30,7 @@ async fn postgres() -> Postgres {
     postgres
 }
 
-/// Defines each test for both backends. Each one gets a program name of its own, which
+/// Defines each test for every backend. Each one gets a program name of its own, which
 /// keeps it apart from other tests and runs in the same database.
 macro_rules! contract {
     ($($test:ident)*) => {
@@ -37,6 +38,15 @@ macro_rules! contract {
             $(#[tokio::test]
             async fn $test() {
                 super::$test(&super::Memory::default(), &super::program()).await;
+            })*
+        }
+
+        mod json_file {
+            $(#[tokio::test]
+            async fn $test() {
+                let dir = tempfile::tempdir().unwrap();
+                let backend = super::JsonFile::new(dir.path().join("store.json"));
+                super::$test(&backend, &super::program()).await;
             })*
         }
 
@@ -213,7 +223,7 @@ async fn claims_each_task_once_in_order<B: Backend>(backend: &B, program: &str) 
         ..task(r#""\u0000""#)
     };
     let id = first.id;
-    queue(backend, program, vec![first, task("b"), task("c")]).await;
+    queue(backend, program, vec![first, task("2"), task("3")]).await;
 
     let claimed = backend.claim(program, 2, LONG).await.unwrap();
     let expected = ClaimedTask {
@@ -224,17 +234,17 @@ async fn claims_each_task_once_in_order<B: Backend>(backend: &B, program: &str) 
         max_attempts,
     };
     assert_eq!(claimed[0], expected);
-    assert_eq!(claimed[1].command, "b");
+    assert_eq!(claimed[1].command, "2");
     assert_eq!(claimed[1].max_attempts, None);
     assert_eq!(claimed.len(), 2);
 
-    assert_eq!(claim_one(backend, program, LONG).await.command, "c");
+    assert_eq!(claim_one(backend, program, LONG).await.command, "3");
     assert_eq!(backend.claim(program, 10, LONG).await.unwrap(), Vec::new());
 }
 
 async fn claims_a_delayed_task_only_when_due<B: Backend>(backend: &B, program: &str) {
     let delay = Duration::from_millis(300);
-    let delayed = NewTask { delay, ..task("a") };
+    let delayed = NewTask { delay, ..task("1") };
     queue(backend, program, vec![delayed]).await;
 
     assert_eq!(backend.claim(program, 10, LONG).await.unwrap(), Vec::new());
@@ -246,7 +256,7 @@ async fn gives_a_task_to_another_worker_when_its_lease_ends<B: Backend>(
     backend: &B,
     program: &str,
 ) {
-    queue(backend, program, vec![task("a")]).await;
+    queue(backend, program, vec![task("1")]).await;
     let first = claim_one(backend, program, Duration::ZERO).await;
     let second = claim_one(backend, program, LONG).await;
     assert_eq!(second.id, first.id);
@@ -264,7 +274,7 @@ async fn gives_a_task_to_another_worker_when_its_lease_ends<B: Backend>(
 }
 
 async fn renewing_extends_a_lease<B: Backend>(backend: &B, program: &str) {
-    queue(backend, program, vec![task("a")]).await;
+    queue(backend, program, vec![task("1")]).await;
     let task = claim_one(backend, program, Duration::ZERO).await;
 
     assert!(backend.renew(task.lease(), LONG).await.unwrap());
@@ -272,7 +282,7 @@ async fn renewing_extends_a_lease<B: Backend>(backend: &B, program: &str) {
 }
 
 async fn puts_a_task_back<B: Backend>(backend: &B, program: &str) {
-    queue(backend, program, vec![task("a")]).await;
+    queue(backend, program, vec![task("1")]).await;
 
     for (attempt, usage) in [
         (1, AttemptUse::Counts),
@@ -291,39 +301,39 @@ async fn puts_a_task_back<B: Backend>(backend: &B, program: &str) {
     assert_eq!(backend.claim(program, 10, LONG).await.unwrap(), Vec::new());
 }
 
-/// Commits the outcome of a task, which also queues the task "next".
+/// Commits the outcome of a task, which also queues the task "4".
 async fn complete<B: Backend>(backend: &B, program: &str, lease: Lease) -> Outcome {
     let base = state(backend, program).await.map(|s| s.version);
     let commit = Commit {
         cause: Cause::Task(lease),
-        tasks: vec![task("next")],
-        ..commit(base, "done")
+        tasks: vec![task("4")],
+        ..commit(base, "1")
     };
     backend.commit(program, commit).await.unwrap()
 }
 
 async fn a_commit_completes_its_task<B: Backend>(backend: &B, program: &str) {
-    queue(backend, program, vec![task("a")]).await;
+    queue(backend, program, vec![task("1")]).await;
     let lease = claim_one(backend, program, Duration::ZERO).await.lease();
 
     let first = complete(backend, program, lease).await;
     assert_eq!(first, Outcome::Applied);
-    assert_eq!(state(backend, program).await.unwrap().state, "done");
+    assert_eq!(state(backend, program).await.unwrap().state, "1");
     let repeated = complete(backend, program, lease).await;
     assert_eq!(repeated, Outcome::LeaseLost);
 
-    // The completed task is gone, and "next" is there once.
-    assert_eq!(claim_one(backend, program, LONG).await.command, "next");
+    // The completed task is gone, and the next one is there once.
+    assert_eq!(claim_one(backend, program, LONG).await.command, "4");
 }
 
 async fn a_refused_commit_changes_nothing<B: Backend>(backend: &B, program: &str) {
-    queue(backend, program, vec![task("a")]).await;
+    queue(backend, program, vec![task("1")]).await;
     let stored = state(backend, program).await;
     let lease = claim_one(backend, program, LONG).await.lease();
 
     let conflicting = Commit {
         cause: Cause::Task(lease),
-        tasks: vec![task("b")],
+        tasks: vec![task("2")],
         ..commit(None, "1")
     };
     let conflict = backend.commit(program, conflicting.clone()).await.unwrap();
@@ -344,7 +354,7 @@ async fn a_refused_commit_changes_nothing<B: Backend>(backend: &B, program: &str
 }
 
 async fn finishes_a_task<B: Backend>(backend: &B, program: &str) {
-    queue(backend, program, vec![task("a")]).await;
+    queue(backend, program, vec![task("1")]).await;
     let lease = claim_one(backend, program, Duration::ZERO).await.lease();
 
     assert!(backend.finish(lease).await.unwrap());

@@ -1,9 +1,7 @@
 [workspace]
 members = [
     "crates/*",
-    "examples/signup/app",
-    "examples/signup/handler",
-    "examples/signup/program",
+    "examples/signup",
 ]
 resolver = "3"
 
@@ -14,9 +12,7 @@ publish = false
 
 [workspace.dependencies]
 durable = { path = "crates/durable" }
-durable-postgres = { path = "crates/durable-postgres" }
-signup = { path = "examples/signup/program" }
-signup-handler = { path = "examples/signup/handler" }
+durable-json = { path = "crates/durable-json" }
 
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 # `postgres_backend` is Diesel's Postgres SQL dialect without libpq; the
@@ -28,6 +24,7 @@ gh-workflow = "0.10"
 pretty_assertions = "1.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tempfile = "3.0"
 thiserror = "2.0"
 tokio = { version = "1.0", features = ["macros", "rt", "sync", "time"] }
 tokio-postgres = "0.7"
