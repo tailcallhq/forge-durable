@@ -16,6 +16,8 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+const LOCK_RETRY: Duration = Duration::from_millis(2);
+
 fn program() -> ProgramId {
     ProgramId::new("test".into()).unwrap()
 }
@@ -47,13 +49,13 @@ async fn another_process_finds_the_state_and_the_tasks() {
     let path = dir.path().join("store.json");
     let commit = commit(r#"{"count":1}"#);
     let instance = commit.instance.clone();
-    let outcome = JsonFile::new(&path)
+    let outcome = JsonFile::new(&path, LOCK_RETRY)
         .commit(&program(), commit)
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Applied);
 
-    let reopened = JsonFile::new(&path);
+    let reopened = JsonFile::new(&path, LOCK_RETRY);
     let stored = reopened.load(&program(), &instance).await.unwrap().unwrap();
     assert_eq!(stored.state.as_str(), r#"{"count":1}"#);
     let tasks = reopened
@@ -70,7 +72,9 @@ async fn a_damaged_file_is_an_error_and_is_kept() {
     let path = dir.path().join("store.json");
     fs::write(&path, r#"{"instances": ["#).unwrap();
 
-    let error = JsonFile::new(&path).commit(&program(), commit("1")).await;
+    let error = JsonFile::new(&path, LOCK_RETRY)
+        .commit(&program(), commit("1"))
+        .await;
     assert!(matches!(error, Err(Error::Decode(_))), "{error:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"instances": ["#);
 }
@@ -80,7 +84,9 @@ async fn a_state_that_is_not_json_is_refused() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("store.json");
 
-    let error = JsonFile::new(&path).commit(&program(), commit("{")).await;
+    let error = JsonFile::new(&path, LOCK_RETRY)
+        .commit(&program(), commit("{"))
+        .await;
     assert!(matches!(error, Err(Error::NotJson(_))), "{error:?}");
     assert!(!path.exists());
 }
@@ -95,7 +101,7 @@ fn large_commit(id: u64) -> Commit {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_that_gives_up_halfway_does_not_keep_the_lock() {
     let dir = tempdir().unwrap();
-    let store = JsonFile::new(dir.path().join("store.json"));
+    let store = JsonFile::new(dir.path().join("store.json"), LOCK_RETRY);
     let program = program();
     let mut stored = 0;
     for n in 0..60 {
@@ -117,7 +123,7 @@ async fn a_caller_that_gives_up_halfway_does_not_keep_the_lock() {
 fn a_shutdown_in_the_middle_of_changes_ends_and_leaves_a_readable_file() {
     for delay in 0..30 {
         let dir = tempdir().unwrap();
-        let store = JsonFile::new(dir.path().join("store.json"));
+        let store = JsonFile::new(dir.path().join("store.json"), LOCK_RETRY);
         let runtime = Runtime::new().unwrap();
         for n in 0..10 {
             let store = store.clone();

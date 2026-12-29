@@ -121,7 +121,7 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
+    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json", LOCK_RETRY));
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());

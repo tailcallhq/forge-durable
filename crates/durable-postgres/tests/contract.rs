@@ -19,6 +19,8 @@ const LIMITS: Limits = Limits {
     max_connections: 10,
 };
 
+const LOCK_RETRY: Duration = Duration::from_millis(2);
+
 /// Longer than any test takes.
 const LONG: Duration = Duration::from_secs(600);
 
@@ -45,7 +47,8 @@ macro_rules! contract {
             $(#[tokio::test]
             async fn $test() {
                 let dir = tempfile::tempdir().unwrap();
-                let driver = super::JsonFile::new(dir.path().join("store.json"));
+                let path = dir.path().join("store.json");
+                let driver = super::JsonFile::new(path, super::LOCK_RETRY);
                 super::$test(&driver, &super::program()).await;
             })*
         }

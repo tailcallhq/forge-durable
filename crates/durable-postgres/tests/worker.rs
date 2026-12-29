@@ -22,10 +22,16 @@ const LIMITS: Limits = Limits {
 const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(4).unwrap(),
     lease: Duration::from_millis(500),
+    lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_millis(20),
     max_attempts: NonZeroU32::new(3).unwrap(),
     min_backoff: Duration::from_millis(10),
+    backoff_factor: NonZeroU32::new(2).unwrap(),
     max_backoff: Duration::from_millis(50),
+    unreadable_delay: Duration::from_millis(50),
+    max_event_batch: NonZeroUsize::new(100).unwrap(),
+    store_timeout: Duration::from_millis(500),
+    store_retry_interval: Duration::from_millis(20),
 };
 
 /// Adds up the squares of numbers, each in a command of its own.
