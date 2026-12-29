@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, Backend, ClaimedTask, Cmd, Commit, Engine, Failure, Handler, Instance, InstanceId,
+    AttemptUse, ClaimedTask, Cmd, Commit, Driver, Engine, Failure, Handler, Instance, InstanceId,
     Lease, Memory, OrgId, Outcome, Owner, Program, Snapshot, Task, UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
@@ -110,23 +110,31 @@ impl Unreliable {
     }
 }
 
-impl Backend for Unreliable {
+impl Driver for Unreliable {
     type Error = io::Error;
 
-    async fn load(&self, program: &str, instance: &Instance) -> io::Result<Option<Snapshot>> {
+    async fn load<P: Program>(
+        &self,
+        program: &P,
+        instance: &Instance,
+    ) -> io::Result<Option<Snapshot<P::State>>> {
         Ok(self.up()?.load(program, instance).await.unwrap())
     }
 
-    async fn commit(&self, program: &str, commit: Commit) -> io::Result<Outcome> {
+    async fn commit<P: Program>(
+        &self,
+        program: &P,
+        commit: Commit<P::State, P::Command>,
+    ) -> io::Result<Outcome> {
         Ok(self.up()?.commit(program, commit).await.unwrap())
     }
 
-    async fn claim(
+    async fn claim<P: Program>(
         &self,
-        program: &str,
+        program: &P,
         limit: usize,
         lease: Duration,
-    ) -> io::Result<Vec<ClaimedTask>> {
+    ) -> io::Result<Vec<ClaimedTask<P::Command>>> {
         Ok(self.up()?.claim(program, limit, lease).await.unwrap())
     }
 
@@ -179,7 +187,7 @@ impl Setup {
     }
 
     fn set_down(&self, down: bool) {
-        self.engine.backend().down.store(down, Ordering::Relaxed);
+        self.engine.driver().down.store(down, Ordering::Relaxed);
     }
 
     async fn assert_state(&self, expected: &[&str]) {
@@ -194,7 +202,7 @@ impl Setup {
     /// Whether the queue is empty, also of delayed and leased tasks.
     async fn assert_no_tasks_left(&self) {
         sleep(Duration::from_secs(1_000)).await;
-        let tasks = self.engine.backend().claim("recorder", 1, OPTIONS.lease);
+        let tasks = self.engine.driver().claim(&Recorder, 1, OPTIONS.lease);
         assert_eq!(tasks.await.unwrap(), Vec::new());
     }
 }
@@ -410,7 +418,7 @@ impl Program for NewerRecorder {
 #[tokio::test(start_paused = true)]
 async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     let setup = Setup::new();
-    let newer = Engine::new(NewerRecorder, setup.engine.backend().clone());
+    let newer = Engine::new(NewerRecorder, setup.engine.driver().clone());
     newer.send(&instance(), ()).await.unwrap();
     let older = setup.worker(pending());
     seconds(200).await;
@@ -418,9 +426,7 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     setup.assert_attempts(&[]);
 
     seconds(OPTIONS.max_backoff.as_secs()).await;
-    let claimed = newer
-        .backend()
-        .claim(newer.program().name(), 1, OPTIONS.lease);
+    let claimed = newer.driver().claim(newer.program(), 1, OPTIONS.lease);
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));

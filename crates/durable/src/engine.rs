@@ -3,32 +3,31 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::json::{decode, encode};
-use crate::{Backend, Cause, Commit, Error, Instance, NewTask, Outcome, Program, Snapshot};
+use crate::{Cause, Commit, Driver, Error, Instance, Json, NewTask, Outcome, Program, Snapshot};
 
 /// Applies events to the instances of a program. Any number of processes can do so at
 /// once. It runs no commands: for that, start a [`crate::Worker`].
-pub struct Engine<P, B> {
+pub struct Engine<P, D> {
     program: Arc<P>,
-    backend: B,
+    driver: D,
     queued: Arc<Notify>,
 }
 
-impl<P, B: Clone> Clone for Engine<P, B> {
+impl<P, D: Clone> Clone for Engine<P, D> {
     fn clone(&self) -> Self {
         Self {
             program: self.program.clone(),
-            backend: self.backend.clone(),
+            driver: self.driver.clone(),
             queued: self.queued.clone(),
         }
     }
 }
 
-impl<P: Program, B: Backend> Engine<P, B> {
-    pub fn new(program: P, backend: B) -> Self {
+impl<P: Program, D: Driver> Engine<P, D> {
+    pub fn new(program: P, driver: D) -> Self {
         Self {
             program: Arc::new(program),
-            backend,
+            driver,
             queued: Arc::new(Notify::new()),
         }
     }
@@ -37,8 +36,8 @@ impl<P: Program, B: Backend> Engine<P, B> {
         &self.program
     }
 
-    pub fn backend(&self) -> &B {
-        &self.backend
+    pub fn driver(&self) -> &D {
+        &self.driver
     }
 
     /// Tells the workers on clones of this engine about new tasks, so that they need
@@ -48,15 +47,17 @@ impl<P: Program, B: Backend> Engine<P, B> {
     }
 
     /// Returns `None` for an instance that has had no event yet.
-    pub async fn state(&self, instance: &Instance) -> Result<Option<P::State>, Error<B::Error>> {
+    pub async fn state(&self, instance: &Instance) -> Result<Option<P::State>, Error<D::Error>> {
         let snapshot = self.load(instance).await?;
-        snapshot.map(|s| decode(&s.state)).transpose()
+        snapshot
+            .map(|s| s.state.decode().map_err(Error::Decode))
+            .transpose()
     }
 
     /// Applies the event, and creates the instance if this is its first one. Returns
     /// once the outcome is stored. After an error it may be stored too, so to try
     /// again safely, use [`Self::send_once`].
-    pub async fn send(&self, instance: &Instance, event: P::Event) -> Result<(), Error<B::Error>> {
+    pub async fn send(&self, instance: &Instance, event: P::Event) -> Result<(), Error<D::Error>> {
         self.apply(instance, event, Cause::Unnamed).await?;
         Ok(())
     }
@@ -68,7 +69,7 @@ impl<P: Program, B: Backend> Engine<P, B> {
         instance: &Instance,
         event_id: Uuid,
         event: P::Event,
-    ) -> Result<(), Error<B::Error>> {
+    ) -> Result<(), Error<D::Error>> {
         self.apply(instance, event, Cause::Named(event_id)).await?;
         Ok(())
     }
@@ -80,10 +81,13 @@ impl<P: Program, B: Backend> Engine<P, B> {
         instance: &Instance,
         event: P::Event,
         cause: Cause,
-    ) -> Result<Outcome, Error<B::Error>> {
+    ) -> Result<Outcome, Error<D::Error>> {
         loop {
             let (base, state) = match self.load(instance).await? {
-                Some(snapshot) => (Some(snapshot.version), decode(&snapshot.state)?),
+                Some(snapshot) => {
+                    let state = snapshot.state.decode().map_err(Error::Decode)?;
+                    (Some(snapshot.version), state)
+                }
                 None => (None, P::State::default()),
             };
             let (cmd, state) = self.program.update(event.clone(), state);
@@ -93,7 +97,7 @@ impl<P: Program, B: Backend> Engine<P, B> {
                 .map(|call| {
                     Ok(NewTask {
                         id: Uuid::now_v7(),
-                        command: encode(&call.command)?,
+                        command: Json::encode(&call.command).map_err(Error::Encode)?,
                         delay: call.after,
                         max_attempts: call.max_attempts,
                     })
@@ -103,16 +107,16 @@ impl<P: Program, B: Backend> Engine<P, B> {
             let commit = Commit {
                 instance: instance.clone(),
                 base,
-                state: encode(&state)?,
+                state: Json::encode(&state).map_err(Error::Encode)?,
                 tasks,
                 cause,
             };
 
             let outcome = self
-                .backend
-                .commit(self.program.name(), commit)
+                .driver
+                .commit(self.program(), commit)
                 .await
-                .map_err(Error::Backend)?;
+                .map_err(Error::Driver)?;
             if outcome == Outcome::Conflict {
                 continue;
             }
@@ -123,10 +127,13 @@ impl<P: Program, B: Backend> Engine<P, B> {
         }
     }
 
-    async fn load(&self, instance: &Instance) -> Result<Option<Snapshot>, Error<B::Error>> {
-        self.backend
-            .load(self.program.name(), instance)
+    async fn load(
+        &self,
+        instance: &Instance,
+    ) -> Result<Option<Snapshot<P::State>>, Error<D::Error>> {
+        self.driver
+            .load(self.program(), instance)
             .await
-            .map_err(Error::Backend)
+            .map_err(Error::Driver)
     }
 }

@@ -2,13 +2,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use durable::{AttemptUse, Backend, ClaimedTask, Commit, Instance, Lease, Outcome, Snapshot};
+use durable::{
+    AttemptUse, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, Program, Snapshot,
+};
 
 use crate::error::Error;
 use crate::file;
 use crate::tables::Tables;
 
-/// A [`Backend`] in one JSON file, which several processes on one machine can share.
+/// A [`Driver`] in one JSON file, which several processes on one machine can share.
 /// Every change rewrites the whole file, so keep it to small amounts of data.
 #[derive(Clone)]
 pub struct JsonFile {
@@ -35,27 +37,35 @@ impl JsonFile {
     }
 }
 
-impl Backend for JsonFile {
+impl Driver for JsonFile {
     type Error = Error;
 
-    async fn load(&self, program: &str, instance: &Instance) -> Result<Option<Snapshot>, Error> {
+    async fn load<P: Program>(
+        &self,
+        program: &P,
+        instance: &Instance,
+    ) -> Result<Option<Snapshot<P::State>>, Error> {
         let tables = file::read(&self.path).await?;
-        Ok(tables.load(program, instance))
+        Ok(tables.load(program.name(), instance))
     }
 
-    async fn commit(&self, program: &str, commit: Commit) -> Result<Outcome, Error> {
-        let program = program.to_owned();
+    async fn commit<P: Program>(
+        &self,
+        program: &P,
+        commit: Commit<P::State, P::Command>,
+    ) -> Result<Outcome, Error> {
+        let program = program.name().to_owned();
         self.update(move |tables| tables.commit(&program, commit))
             .await
     }
 
-    async fn claim(
+    async fn claim<P: Program>(
         &self,
-        program: &str,
+        program: &P,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask>, Error> {
-        let program = program.to_owned();
+    ) -> Result<Vec<ClaimedTask<P::Command>>, Error> {
+        let program = program.name().to_owned();
         self.update(move |tables| tables.claim(&program, limit, lease))
             .await
     }

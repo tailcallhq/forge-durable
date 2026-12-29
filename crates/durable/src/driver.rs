@@ -4,36 +4,36 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::Instance;
+use crate::{Instance, Json, Program};
 
-/// Where instances and their tasks are stored. States and commands are JSON that it
-/// never looks into, and all times are durations on its own clock.
-pub trait Backend: Clone + Send + Sync + 'static {
+/// Where instances and their tasks are stored, apart for each [`Program::name`]. It
+/// never looks into states and commands, and all times are durations on its own clock.
+pub trait Driver: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Returns `None` for an instance that has had no event yet.
-    fn load(
+    fn load<P: Program>(
         &self,
-        program: &str,
+        program: &P,
         instance: &Instance,
-    ) -> impl Future<Output = Result<Option<Snapshot>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Snapshot<P::State>>, Self::Error>> + Send;
 
     /// Stores all of the commit, or nothing unless it is [`Outcome::Applied`]. If
     /// several other outcomes fit, it returns any of them.
-    fn commit(
+    fn commit<P: Program>(
         &self,
-        program: &str,
-        commit: Commit,
+        program: &P,
+        commit: Commit<P::State, P::Command>,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
 
     /// Leases up to `limit` tasks that are due, longest due first, and counts an
     /// attempt for each. No one else gets them before the lease ends.
-    fn claim(
+    fn claim<P: Program>(
         &self,
-        program: &str,
+        program: &P,
         limit: usize,
         lease: Duration,
-    ) -> impl Future<Output = Result<Vec<ClaimedTask>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<ClaimedTask<P::Command>>, Self::Error>> + Send;
 
     /// Makes the lease end this long from now. Like the methods below, it returns
     /// whether the lease was still held, and changes nothing if not.
@@ -56,20 +56,20 @@ pub trait Backend: Clone + Send + Sync + 'static {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot {
+pub struct Snapshot<S> {
     /// Differs for every commit to the instance.
     pub version: i64,
-    pub state: String,
+    pub state: Json<S>,
 }
 
 /// The effect of one event.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Commit {
+pub struct Commit<S, C> {
     pub instance: Instance,
     /// The version that the new state is based on: `None` if there was no instance.
     pub base: Option<i64>,
-    pub state: String,
-    pub tasks: Vec<NewTask>,
+    pub state: Json<S>,
+    pub tasks: Vec<NewTask<C>>,
     pub cause: Cause,
 }
 
@@ -96,24 +96,24 @@ pub enum Outcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewTask {
+pub struct NewTask<C> {
     pub id: Uuid,
-    pub command: String,
+    pub command: Json<C>,
     pub delay: Duration,
     pub max_attempts: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimedTask {
+pub struct ClaimedTask<C> {
     pub id: Uuid,
     pub instance: Instance,
-    pub command: String,
+    pub command: Json<C>,
     /// Which attempt this is, starting at 1.
     pub attempt: u32,
     pub max_attempts: Option<NonZeroU32>,
 }
 
-impl ClaimedTask {
+impl<C> ClaimedTask<C> {
     pub fn lease(&self) -> Lease {
         Lease {
             task_id: self.id,

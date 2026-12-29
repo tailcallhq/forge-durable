@@ -7,9 +7,8 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
-use crate::json::decode;
 use crate::{
-    AttemptUse, Backend, Cause, ClaimedTask, Engine, Error, Failure, Handler, Lease, Program, Task,
+    AttemptUse, Cause, ClaimedTask, Driver, Engine, Error, Failure, Handler, Lease, Program, Task,
 };
 
 /// The binary fills these in from its config.
@@ -32,13 +31,13 @@ pub struct WorkerOptions {
 
 /// Runs the queued commands of a program and applies the events that come out. Run as
 /// many as you like, in any process.
-pub struct Worker<P, B, H> {
-    engine: Engine<P, B>,
+pub struct Worker<P, D, H> {
+    engine: Engine<P, D>,
     handler: Arc<H>,
     options: WorkerOptions,
 }
 
-impl<P, B: Clone, H> Clone for Worker<P, B, H> {
+impl<P, D: Clone, H> Clone for Worker<P, D, H> {
     fn clone(&self) -> Self {
         Self {
             engine: self.engine.clone(),
@@ -48,9 +47,9 @@ impl<P, B: Clone, H> Clone for Worker<P, B, H> {
     }
 }
 
-impl<P: Program, B: Backend, H: Handler<P>> Worker<P, B, H> {
+impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     /// The handler can keep a clone of the engine, to send events while it runs.
-    pub fn new(engine: Engine<P, B>, handler: H, options: WorkerOptions) -> Self {
+    pub fn new(engine: Engine<P, D>, handler: H, options: WorkerOptions) -> Self {
         Self {
             engine,
             handler: Arc::new(handler),
@@ -85,11 +84,11 @@ impl<P: Program, B: Backend, H: Handler<P>> Worker<P, B, H> {
     }
 
     async fn start(&self, limit: usize, running: &mut JoinSet<()>) {
-        let program = self.engine.program().name();
+        let program = self.engine.program();
         let lease_end = Instant::now() + self.options.lease;
         let claim = self
             .engine
-            .backend()
+            .driver()
             .claim(program, limit, self.options.lease);
         match claim.await {
             Ok(tasks) => {
@@ -102,12 +101,18 @@ impl<P: Program, B: Backend, H: Handler<P>> Worker<P, B, H> {
                     });
                 }
             }
-            Err(error) => tracing::error!(program, ?error, "could not claim tasks"),
+            Err(error) => {
+                tracing::error!(program = program.name(), ?error, "could not claim tasks")
+            }
         }
     }
 
-    async fn process(&self, task: &ClaimedTask, lease_end: Instant) -> Result<(), Error<B::Error>> {
-        let command = match decode::<P::Command, B::Error>(&task.command) {
+    async fn process(
+        &self,
+        task: &ClaimedTask<P::Command>,
+        lease_end: Instant,
+    ) -> Result<(), Error<D::Error>> {
+        let command = match task.command.decode() {
             Ok(command) => command,
             // Probably queued by a newer release. This worker will not learn to read
             // it, but one of that release can.
@@ -149,19 +154,19 @@ impl<P: Program, B: Backend, H: Handler<P>> Worker<P, B, H> {
                 let event = self
                     .engine
                     .program()
-                    .failed(decode(&task.command)?, failure);
+                    .failed(task.command.decode().map_err(Error::Decode)?, failure);
                 self.finish(task, Some(event)).await
             }
         }
     }
 
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
-    /// it may be, because the backend has not answered for too long.
+    /// it may be, because the driver has not answered for too long.
     async fn hold(&self, lease: Lease, mut lease_end: Instant) {
         loop {
             sleep(self.options.lease / 3).await;
             let renewed_at = Instant::now();
-            let renewal = self.engine.backend().renew(lease, self.options.lease);
+            let renewal = self.engine.driver().renew(lease, self.options.lease);
             match timeout_at(lease_end, renewal).await {
                 Ok(Ok(true)) => lease_end = renewed_at + self.options.lease,
                 Ok(Ok(false)) | Err(_) => return,
@@ -177,9 +182,9 @@ impl<P: Program, B: Backend, H: Handler<P>> Worker<P, B, H> {
     /// work that is done. Repeating is safe, as a stored result ends the lease.
     async fn finish(
         &self,
-        task: &ClaimedTask,
+        task: &ClaimedTask<P::Command>,
         event: Option<P::Event>,
-    ) -> Result<(), Error<B::Error>> {
+    ) -> Result<(), Error<D::Error>> {
         let deadline = Instant::now() + self.options.lease;
         loop {
             let result = match &event {
@@ -189,8 +194,8 @@ impl<P: Program, B: Backend, H: Handler<P>> Worker<P, B, H> {
                     applied.await.map(|_| ())
                 }
                 None => {
-                    let finished = self.engine.backend().finish(task.lease());
-                    finished.await.map(|_| ()).map_err(Error::Backend)
+                    let finished = self.engine.driver().finish(task.lease());
+                    finished.await.map(|_| ()).map_err(Error::Driver)
                 }
             };
             match result {
@@ -205,12 +210,12 @@ impl<P: Program, B: Backend, H: Handler<P>> Worker<P, B, H> {
 
     async fn put_back(
         &self,
-        task: &ClaimedTask,
+        task: &ClaimedTask<P::Command>,
         delay: Duration,
         attempt: AttemptUse,
-    ) -> Result<(), Error<B::Error>> {
-        let put_back = self.engine.backend().put_back(task.lease(), delay, attempt);
-        put_back.await.map_err(Error::Backend)?;
+    ) -> Result<(), Error<D::Error>> {
+        let put_back = self.engine.driver().put_back(task.lease(), delay, attempt);
+        put_back.await.map_err(Error::Driver)?;
         Ok(())
     }
 
@@ -228,6 +233,6 @@ fn log_panic(ended: Result<(), tokio::task::JoinError>) {
     }
 }
 
-fn log_error(task: &ClaimedTask, error: &impl std::error::Error, message: &str) {
+fn log_error<C>(task: &ClaimedTask<C>, error: &impl std::error::Error, message: &str) {
     tracing::warn!(task = %task.id, attempt = task.attempt, ?error, "{message}");
 }

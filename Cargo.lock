@@ -391,6 +391,7 @@ dependencies = [
  "durable-json",
  "pretty_assertions",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

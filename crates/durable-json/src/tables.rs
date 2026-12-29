@@ -2,8 +2,8 @@ use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
-    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, OrgId, Outcome, Owner,
-    Snapshot, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Json, Lease, OrgId, Outcome,
+    Owner, Snapshot, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -48,17 +48,17 @@ struct StoredTask {
 }
 
 impl Tables {
-    pub fn load(&self, program: &str, instance: &Instance) -> Option<Snapshot> {
+    pub fn load<S>(&self, program: &str, instance: &Instance) -> Option<Snapshot<S>> {
         let key = Key::new(program, instance);
         let stored = self.instances.iter().find(|stored| stored.key == key)?;
         Some(Snapshot {
             version: stored.version,
-            state: stored.state.get().to_owned(),
+            state: Json::from_stored(stored.state.get().to_owned()),
         })
     }
 
     /// Checks everything before it changes anything.
-    pub fn commit(&mut self, program: &str, commit: Commit) -> Result<Outcome, Error> {
+    pub fn commit<S, C>(&mut self, program: &str, commit: Commit<S, C>) -> Result<Outcome, Error> {
         let key = Key::new(program, &commit.instance);
         let index = self.instances.iter().position(|stored| stored.key == key);
         let stored = index.map(|index| &self.instances[index]);
@@ -113,12 +113,12 @@ impl Tables {
         Ok(Outcome::Applied)
     }
 
-    pub fn claim(
+    pub fn claim<C>(
         &mut self,
         program: &str,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask>, Error> {
+    ) -> Result<Vec<ClaimedTask<C>>, Error> {
         let now = from_now(Duration::ZERO);
         let mut due: Vec<_> = self
             .tasks
@@ -137,7 +137,7 @@ impl Tables {
                         .instance
                         .instance()
                         .ok_or(Error::InvalidStoredTask(task.id))?,
-                    command: task.command.get().to_owned(),
+                    command: Json::from_stored(task.command.get().to_owned()),
                     attempt: task.attempts,
                     max_attempts: task.max_attempts,
                 })
@@ -190,8 +190,8 @@ impl Key {
     }
 }
 
-fn raw(json: String) -> Result<Box<RawValue>, Error> {
-    RawValue::from_string(json).map_err(Error::NotJson)
+fn raw<T>(json: Json<T>) -> Result<Box<RawValue>, Error> {
+    RawValue::from_string(json.into_string()).map_err(Error::NotJson)
 }
 
 /// By the clock of the system, which goes on while no process runs.

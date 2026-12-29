@@ -7,9 +7,12 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{AttemptUse, Backend, Cause, ClaimedTask, Commit, Instance, Lease, Outcome, Snapshot};
+use crate::{
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Json, Lease, Outcome, Program,
+    Snapshot,
+};
 
-/// A [`Backend`] for tests, which forgets everything when the last clone is dropped.
+/// A [`Driver`] for tests, which forgets everything when the last clone is dropped.
 /// It follows Tokio's clock, so tests can pause time.
 #[derive(Clone, Default)]
 pub struct Memory {
@@ -23,8 +26,10 @@ struct Tables {
     tasks: HashMap<Uuid, StoredTask>,
 }
 
+#[derive(Default)]
 struct StoredInstance {
-    snapshot: Snapshot,
+    version: i64,
+    state: String,
     event_ids: HashSet<Uuid>,
 }
 
@@ -50,24 +55,32 @@ impl Tables {
     }
 }
 
-impl Backend for Memory {
+impl Driver for Memory {
     type Error = Infallible;
 
-    async fn load(
+    async fn load<P: Program>(
         &self,
-        program: &str,
+        program: &P,
         instance: &Instance,
-    ) -> Result<Option<Snapshot>, Infallible> {
-        let key = (program.to_owned(), instance.clone());
+    ) -> Result<Option<Snapshot<P::State>>, Infallible> {
+        let key = (program.name().to_owned(), instance.clone());
         let tables = self.tables();
-        Ok(tables.instances.get(&key).map(|i| i.snapshot.clone()))
+        let stored = tables.instances.get(&key);
+        Ok(stored.map(|stored| Snapshot {
+            version: stored.version,
+            state: Json::from_stored(stored.state.clone()),
+        }))
     }
 
-    async fn commit(&self, program: &str, commit: Commit) -> Result<Outcome, Infallible> {
-        let key = (program.to_owned(), commit.instance.clone());
+    async fn commit<P: Program>(
+        &self,
+        program: &P,
+        commit: Commit<P::State, P::Command>,
+    ) -> Result<Outcome, Infallible> {
+        let key = (program.name().to_owned(), commit.instance.clone());
         let mut tables = self.tables();
         let stored = tables.instances.get(&key);
-        let version = stored.map(|instance| instance.snapshot.version);
+        let version = stored.map(|instance| instance.version);
         let refused = match commit.cause {
             Cause::Named(id) if stored.is_some_and(|i| i.event_ids.contains(&id)) => {
                 Some(Outcome::Duplicate)
@@ -79,18 +92,9 @@ impl Backend for Memory {
             return Ok(outcome);
         }
 
-        let snapshot = Snapshot {
-            version: version.unwrap_or(0) + 1,
-            state: commit.state,
-        };
-        let stored = tables
-            .instances
-            .entry(key)
-            .or_insert_with(|| StoredInstance {
-                snapshot: snapshot.clone(),
-                event_ids: HashSet::new(),
-            });
-        stored.snapshot = snapshot;
+        let stored = tables.instances.entry(key).or_default();
+        stored.version += 1;
+        stored.state = commit.state.into_string();
         match commit.cause {
             Cause::Unnamed => {}
             Cause::Named(id) => {
@@ -102,9 +106,9 @@ impl Backend for Memory {
         }
         for task in commit.tasks {
             let stored = StoredTask {
-                program: program.to_owned(),
+                program: program.name().to_owned(),
                 instance: commit.instance.clone(),
-                command: task.command,
+                command: task.command.into_string(),
                 attempts: 0,
                 max_attempts: task.max_attempts,
                 due_at: Instant::now() + task.delay,
@@ -114,18 +118,18 @@ impl Backend for Memory {
         Ok(Outcome::Applied)
     }
 
-    async fn claim(
+    async fn claim<P: Program>(
         &self,
-        program: &str,
+        program: &P,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask>, Infallible> {
+    ) -> Result<Vec<ClaimedTask<P::Command>>, Infallible> {
         let now = Instant::now();
         let mut tables = self.tables();
         let mut due: Vec<_> = tables
             .tasks
             .iter_mut()
-            .filter(|(_, task)| task.program == program && task.due_at <= now)
+            .filter(|(_, task)| task.program == program.name() && task.due_at <= now)
             .collect();
         due.sort_by_key(|(id, task)| (task.due_at, **id));
         let claimed = due.into_iter().take(limit).map(|(id, task)| {
@@ -134,7 +138,7 @@ impl Backend for Memory {
             ClaimedTask {
                 id: *id,
                 instance: task.instance.clone(),
-                command: task.command.clone(),
+                command: Json::from_stored(task.command.clone()),
                 attempt: task.attempts,
                 max_attempts: task.max_attempts,
             }

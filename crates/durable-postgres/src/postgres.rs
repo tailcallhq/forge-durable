@@ -9,8 +9,8 @@ use diesel::{
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    AttemptUse, Backend, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, OrgId, Outcome,
-    Owner, Snapshot, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Json, Lease, OrgId,
+    Outcome, Owner, Program, Snapshot, UserId,
 };
 use uuid::Uuid;
 
@@ -36,7 +36,7 @@ const CLAIM: &str = "
     )
     SELECT * FROM claimed ORDER BY due_at, id";
 
-/// A [`Backend`] with a connection pool of its own, which its clones share.
+/// A [`Driver`] with a connection pool of its own, which its clones share.
 #[derive(Clone)]
 pub struct Postgres {
     database: Database,
@@ -68,7 +68,7 @@ struct ClaimedRow {
     max_attempts: Option<i64>,
 }
 
-impl TryFrom<ClaimedRow> for ClaimedTask {
+impl<C> TryFrom<ClaimedRow> for ClaimedTask<C> {
     type Error = Error;
 
     fn try_from(row: ClaimedRow) -> Result<Self, Error> {
@@ -88,44 +88,55 @@ impl TryFrom<ClaimedRow> for ClaimedTask {
         Ok(ClaimedTask {
             id: row.id,
             instance: Instance { owner, id },
-            command: row.command,
+            command: Json::from_stored(row.command),
             attempt: u32::try_from(row.attempts).map_err(|_| invalid())?,
             max_attempts,
         })
     }
 }
 
-impl Backend for Postgres {
+impl Driver for Postgres {
     type Error = Error;
 
-    async fn load(&self, program: &str, instance: &Instance) -> Result<Option<Snapshot>, Error> {
+    async fn load<P: Program>(
+        &self,
+        program: &P,
+        instance: &Instance,
+    ) -> Result<Option<Snapshot<P::State>>, Error> {
         let query = instances::table
-            .find(key(program, instance))
+            .find(key(program.name(), instance))
             .select((instances::version, instances::state));
         let row: Option<(i64, String)> = self
             .database
             .run(async |c| query.first(c).await.optional())
             .await?;
-        Ok(row.map(|(version, state)| Snapshot { version, state }))
+        Ok(row.map(|(version, state)| Snapshot {
+            version,
+            state: Json::from_stored(state),
+        }))
     }
 
-    async fn commit(&self, program: &str, commit: Commit) -> Result<Outcome, Error> {
+    async fn commit<P: Program>(
+        &self,
+        program: &P,
+        commit: Commit<P::State, P::Command>,
+    ) -> Result<Outcome, Error> {
         self.database
             .run(async |c| {
-                c.transaction(async |c| write(c, program, &commit).await)
+                c.transaction(async |c| write(c, program.name(), &commit).await)
                     .await
             })
             .await
     }
 
-    async fn claim(
+    async fn claim<P: Program>(
         &self,
-        program: &str,
+        program: &P,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask>, Error> {
+    ) -> Result<Vec<ClaimedTask<P::Command>>, Error> {
         let query = diesel::sql_query(CLAIM)
-            .bind::<Text, _>(program)
+            .bind::<Text, _>(program.name())
             .bind::<BigInt, _>(i64::try_from(limit).unwrap_or(i64::MAX))
             .bind::<Interval, _>(interval(lease));
         let rows: Vec<ClaimedRow> = self.database.run(async |c| query.load(c).await).await?;
@@ -177,7 +188,11 @@ fn key<'a>(program: &'a str, instance: &'a Instance) -> Key<'a> {
 
 /// Checks everything before it writes anything, so the caller can also end the
 /// transaction normally when the commit does not apply.
-async fn write(c: &mut AsyncPgConnection, program: &str, commit: &Commit) -> QueryResult<Outcome> {
+async fn write<S, C>(
+    c: &mut AsyncPgConnection,
+    program: &str,
+    commit: &Commit<S, C>,
+) -> QueryResult<Outcome> {
     let key = key(program, &commit.instance);
     match commit.cause {
         Cause::Unnamed => {}
@@ -203,10 +218,10 @@ async fn write(c: &mut AsyncPgConnection, program: &str, commit: &Commit) -> Que
 
 /// Whether the instance still had the base version. Its lock on the row makes all
 /// other commits to the instance wait until this one ends.
-async fn write_state(
+async fn write_state<S, C>(
     c: &mut AsyncPgConnection,
     key @ (program, org_id, user_id, id): Key<'_>,
-    commit: &Commit,
+    commit: &Commit<S, C>,
 ) -> QueryResult<bool> {
     let written = match commit.base {
         None => {
@@ -217,7 +232,7 @@ async fn write_state(
                     instances::user_id.eq(user_id),
                     instances::id.eq(id),
                     instances::version.eq(1_i64),
-                    instances::state.eq(&commit.state),
+                    instances::state.eq(commit.state.as_str()),
                 ))
                 .on_conflict_do_nothing()
                 .execute(c)
@@ -228,7 +243,7 @@ async fn write_state(
                 .filter(instances::version.eq(base))
                 .set((
                     instances::version.eq(base + 1),
-                    instances::state.eq(&commit.state),
+                    instances::state.eq(commit.state.as_str()),
                     instances::updated_at.eq(now),
                 ))
                 .execute(c)
@@ -286,10 +301,10 @@ async fn remove_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<boo
     Ok(removed > 0)
 }
 
-async fn insert_tasks(
+async fn insert_tasks<S, C>(
     c: &mut AsyncPgConnection,
     (program, org_id, user_id, instance_id): Key<'_>,
-    commit: &Commit,
+    commit: &Commit<S, C>,
 ) -> QueryResult<()> {
     // One statement per task: a single one would limit how many a commit can have,
     // as Postgres takes at most 65535 parameters.
@@ -302,7 +317,7 @@ async fn insert_tasks(
                 tasks::org_id.eq(org_id),
                 tasks::user_id.eq(user_id),
                 tasks::instance_id.eq(instance_id),
-                tasks::command.eq(&task.command),
+                tasks::command.eq(task.command.as_str()),
                 tasks::max_attempts.eq(task.max_attempts.map(|max| i64::from(max.get()))),
                 tasks::due_at.eq(due_at),
             ))

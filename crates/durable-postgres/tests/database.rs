@@ -5,7 +5,10 @@ use std::time::Duration;
 use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use durable::{Backend, Cause, Commit, Instance, InstanceId, OrgId, Outcome, Owner, UserId};
+use durable::{
+    Cause, Cmd, Commit, Driver, Failure, Instance, InstanceId, Json, OrgId, Outcome, Owner,
+    Program, UserId,
+};
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;
 use uuid::Uuid;
@@ -16,13 +19,32 @@ const LIMITS: Limits = Limits {
     max_connections: 1,
 };
 
+/// A program that does nothing, as drivers never look into states and commands.
+struct TestDatabase;
+
+impl Program for TestDatabase {
+    type State = u32;
+    type Event = ();
+    type Command = u32;
+
+    fn name(&self) -> &str {
+        "test-database"
+    }
+
+    fn update(&self, (): (), state: u32) -> (Cmd<u32>, u32) {
+        (Cmd::none(), state)
+    }
+
+    fn failed(&self, _: u32, _: Failure) {}
+}
+
 fn url() -> String {
     std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md")
 }
 
 async fn claim(postgres: &Postgres) -> Result<(), Error> {
-    let claimed = postgres.claim("test-database", 1, Duration::ZERO).await?;
+    let claimed = postgres.claim(&TestDatabase, 1, Duration::ZERO).await?;
     assert_eq!(claimed, Vec::new());
     Ok(())
 }
@@ -112,9 +134,9 @@ async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
     let commit = Commit {
         instance: Instance { owner, id },
         base: None,
-        state: "0".into(),
+        state: Json::from_stored("0".into()),
         tasks: Vec::new(),
         cause: Cause::Unnamed,
     };
-    postgres.commit("test-database", commit).await
+    postgres.commit(&TestDatabase, commit).await
 }

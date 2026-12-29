@@ -11,12 +11,12 @@ use crate::{Cmd, Instance};
 pub trait Program: Send + Sync + 'static {
     /// The default is the state before the first event. Every event rewrites all of
     /// it, so keep large data elsewhere and only its id in here.
-    type State: Default + Serialize + DeserializeOwned + Send;
+    type State: Default + Serialize + DeserializeOwned + Send + 'static;
     type Event: Clone + Send + Sync;
-    type Command: Serialize + DeserializeOwned + Send;
+    type Command: Serialize + DeserializeOwned + Send + 'static;
 
     /// Separates the instances and tasks of this program from those of others in the
-    /// same backend. Renaming a program abandons what it has stored.
+    /// same driver. Renaming a program abandons what it has stored.
     fn name(&self) -> &str;
 
     /// `(event, state) -> (command, state)`. May run more than once for one event,
