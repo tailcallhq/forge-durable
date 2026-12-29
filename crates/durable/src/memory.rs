@@ -8,8 +8,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Json, Lease, Outcome, ProgramId,
-    Snapshot,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, ProgramId, Snapshot,
 };
 
 /// A [`Driver`] for tests, which forgets everything when the last clone is dropped.
@@ -58,34 +57,30 @@ impl Tables {
 impl Driver for Memory {
     type Error = Infallible;
 
-    async fn load<S: 'static>(
+    async fn load(
         &self,
         program: &ProgramId,
         instance: &Instance,
-    ) -> Result<Option<Snapshot<S>>, Infallible> {
+    ) -> Result<Option<Snapshot>, Infallible> {
         let key = (program.clone(), instance.clone());
         let tables = self.tables();
         let stored = tables.instances.get(&key);
         Ok(stored.map(|stored| Snapshot {
             version: stored.version,
-            state: Json::from_stored(stored.state.clone()),
+            state: stored.state.clone(),
         }))
     }
 
-    async fn commit<S: 'static, C: 'static>(
-        &self,
-        program: &ProgramId,
-        commit: Commit<S, C>,
-    ) -> Result<Outcome, Infallible> {
+    async fn commit(&self, program: &ProgramId, commit: Commit) -> Result<Outcome, Infallible> {
         let key = (program.clone(), commit.instance.clone());
         let mut tables = self.tables();
         let stored = tables.instances.get(&key);
         let version = stored.map(|instance| instance.version);
         let refused = match commit.cause {
             Cause::Named(id) if stored.is_some_and(|i| i.event_ids.contains(&id)) => {
-                Some(Outcome::Duplicate)
+                Some(Outcome::Ignored)
             }
-            Cause::Task(lease) if tables.leased(lease).is_none() => Some(Outcome::LeaseLost),
+            Cause::Task(lease) if tables.leased(lease).is_none() => Some(Outcome::Ignored),
             _ => (version != commit.base).then_some(Outcome::Conflict),
         };
         if let Some(outcome) = refused {
@@ -94,7 +89,7 @@ impl Driver for Memory {
 
         let stored = tables.instances.entry(key).or_default();
         stored.version += 1;
-        stored.state = commit.state.into_string();
+        stored.state = commit.state;
         match commit.cause {
             Cause::Unnamed => {}
             Cause::Named(id) => {
@@ -108,7 +103,7 @@ impl Driver for Memory {
             let stored = StoredTask {
                 program: program.clone(),
                 instance: commit.instance.clone(),
-                command: task.command.into_string(),
+                command: task.command,
                 attempts: 0,
                 max_attempts: task.max_attempts,
                 due_at: Instant::now() + task.delay,
@@ -118,12 +113,12 @@ impl Driver for Memory {
         Ok(Outcome::Applied)
     }
 
-    async fn claim<C: 'static>(
+    async fn claim(
         &self,
         program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask<C>>, Infallible> {
+    ) -> Result<Vec<ClaimedTask>, Infallible> {
         let now = Instant::now();
         let mut tables = self.tables();
         let mut due: Vec<_> = tables
@@ -138,7 +133,7 @@ impl Driver for Memory {
             ClaimedTask {
                 id: *id,
                 instance: task.instance.clone(),
-                command: Json::from_stored(task.command.clone()),
+                command: task.command.clone(),
                 attempt: task.attempts,
                 max_attempts: task.max_attempts,
             }
@@ -146,15 +141,7 @@ impl Driver for Memory {
         Ok(claimed.collect())
     }
 
-    async fn renew(&self, lease: Lease, duration: Duration) -> Result<bool, Infallible> {
-        let mut tables = self.tables();
-        let task = tables.leased(lease);
-        Ok(task
-            .map(|task| task.due_at = Instant::now() + duration)
-            .is_some())
-    }
-
-    async fn put_back(
+    async fn reschedule(
         &self,
         lease: Lease,
         delay: Duration,

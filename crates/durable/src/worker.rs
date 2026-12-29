@@ -107,19 +107,15 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         }
     }
 
-    async fn process(
-        &self,
-        task: &ClaimedTask<P::Command>,
-        lease_end: Instant,
-    ) -> Result<(), Error<D::Error>> {
-        let command = match task.command.decode() {
+    async fn process(&self, task: &ClaimedTask, lease_end: Instant) -> Result<(), Error<D::Error>> {
+        let command = match serde_json::from_str(&task.command) {
             Ok(command) => command,
             // Probably queued by a newer release. This worker will not learn to read
             // it, but one of that release can.
             Err(error) => {
                 log_error(task, &error, "left a task for another release");
                 let delay = self.options.max_backoff;
-                return self.put_back(task, delay, AttemptUse::Unused).await;
+                return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
         let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
@@ -148,13 +144,11 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
                 log_error(task, &error, "an attempt at a task failed");
                 if task.attempt < max_attempts {
                     let delay = self.backoff(task.attempt);
-                    return self.put_back(task, delay, AttemptUse::Counts).await;
+                    return self.reschedule(task, delay, AttemptUse::Counts).await;
                 }
                 let failure = Failure::Failed(error.to_string());
-                let event = self
-                    .engine
-                    .program()
-                    .failed(task.command.decode().map_err(Error::Decode)?, failure);
+                let command = serde_json::from_str(&task.command).map_err(Error::Decode)?;
+                let event = self.engine.program().failed(command, failure);
                 self.finish(task, Some(event)).await
             }
         }
@@ -166,7 +160,8 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         loop {
             sleep(self.options.lease / 3).await;
             let renewed_at = Instant::now();
-            let renewal = self.engine.driver().renew(lease, self.options.lease);
+            let driver = self.engine.driver();
+            let renewal = driver.reschedule(lease, self.options.lease, AttemptUse::Counts);
             match timeout_at(lease_end, renewal).await {
                 Ok(Ok(true)) => lease_end = renewed_at + self.options.lease,
                 Ok(Ok(false)) | Err(_) => return,
@@ -182,7 +177,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     /// work that is done. Repeating is safe, as a stored result ends the lease.
     async fn finish(
         &self,
-        task: &ClaimedTask<P::Command>,
+        task: &ClaimedTask,
         event: Option<P::Event>,
     ) -> Result<(), Error<D::Error>> {
         let deadline = Instant::now() + self.options.lease;
@@ -208,14 +203,15 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         }
     }
 
-    async fn put_back(
+    async fn reschedule(
         &self,
-        task: &ClaimedTask<P::Command>,
+        task: &ClaimedTask,
         delay: Duration,
         attempt: AttemptUse,
     ) -> Result<(), Error<D::Error>> {
-        let put_back = self.engine.driver().put_back(task.lease(), delay, attempt);
-        put_back.await.map_err(Error::Driver)?;
+        let driver = self.engine.driver();
+        let rescheduled = driver.reschedule(task.lease(), delay, attempt);
+        rescheduled.await.map_err(Error::Driver)?;
         Ok(())
     }
 
@@ -233,6 +229,6 @@ fn log_panic(ended: Result<(), tokio::task::JoinError>) {
     }
 }
 
-fn log_error<C>(task: &ClaimedTask<C>, error: &impl std::error::Error, message: &str) {
+fn log_error(task: &ClaimedTask, error: &impl std::error::Error, message: &str) {
     tracing::warn!(task = %task.id, attempt = task.attempt, ?error, "{message}");
 }

@@ -6,7 +6,7 @@ use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    Cause, Commit, Driver, Instance, InstanceId, Json, OrgId, Outcome, Owner, ProgramId, UserId,
+    Cause, Commit, Driver, Instance, InstanceId, OrgId, Outcome, Owner, ProgramId, UserId,
 };
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -28,7 +28,7 @@ fn url() -> String {
 }
 
 async fn claim(postgres: &Postgres) -> Result<(), Error> {
-    let claimed = postgres.claim::<u32>(&program(), 1, Duration::ZERO).await?;
+    let claimed = postgres.claim(&program(), 1, Duration::ZERO).await?;
     assert_eq!(claimed, Vec::new());
     Ok(())
 }
@@ -115,10 +115,10 @@ async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
         user_id: UserId::new("user".into()).unwrap(),
     };
     let id = InstanceId::new(id.into()).unwrap();
-    let commit: Commit<u32, u32> = Commit {
+    let commit = Commit {
         instance: Instance { owner, id },
         base: None,
-        state: Json::from_stored("0".into()),
+        state: "0".into(),
         tasks: Vec::new(),
         cause: Cause::Unnamed,
     };

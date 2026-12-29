@@ -40,47 +40,39 @@ impl JsonFile {
 impl Driver for JsonFile {
     type Error = Error;
 
-    async fn load<S: 'static>(
+    async fn load(
         &self,
         program: &ProgramId,
         instance: &Instance,
-    ) -> Result<Option<Snapshot<S>>, Error> {
+    ) -> Result<Option<Snapshot>, Error> {
         let tables = file::read(&self.path).await?;
         Ok(tables.load(program, instance))
     }
 
-    async fn commit<S: 'static, C: 'static>(
-        &self,
-        program: &ProgramId,
-        commit: Commit<S, C>,
-    ) -> Result<Outcome, Error> {
+    async fn commit(&self, program: &ProgramId, commit: Commit) -> Result<Outcome, Error> {
         let program = program.clone();
         self.update(move |tables| tables.commit(&program, commit))
             .await
     }
 
-    async fn claim<C: 'static>(
+    async fn claim(
         &self,
         program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> Result<Vec<ClaimedTask<C>>, Error> {
+    ) -> Result<Vec<ClaimedTask>, Error> {
         let program = program.clone();
         self.update(move |tables| tables.claim(&program, limit, lease))
             .await
     }
 
-    async fn renew(&self, lease: Lease, duration: Duration) -> Result<bool, Error> {
-        self.put_back(lease, duration, AttemptUse::Counts).await
-    }
-
-    async fn put_back(
+    async fn reschedule(
         &self,
         lease: Lease,
         delay: Duration,
         attempt: AttemptUse,
     ) -> Result<bool, Error> {
-        self.update(move |tables| Ok(tables.put_back(lease, delay, attempt)))
+        self.update(move |tables| Ok(tables.reschedule(lease, delay, attempt)))
             .await
     }
 

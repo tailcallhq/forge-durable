@@ -7,12 +7,10 @@ use std::thread::{sleep, spawn};
 use std::time::Duration;
 
 use durable::{
-    Cause, Commit, Driver, Instance, InstanceId, Json, NewTask, OrgId, Outcome, Owner, ProgramId,
-    UserId,
+    Cause, Commit, Driver, Instance, InstanceId, NewTask, OrgId, Outcome, Owner, ProgramId, UserId,
 };
 use durable_json::{Error, JsonFile};
 use pretty_assertions::assert_eq;
-use serde_json::Value;
 use tempfile::tempdir;
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
@@ -22,7 +20,7 @@ fn program() -> ProgramId {
     ProgramId::new("test".into()).unwrap()
 }
 
-fn commit(state: &str) -> Commit<Value, Value> {
+fn commit(state: &str) -> Commit {
     let owner = Owner {
         org_id: OrgId::new("org".into()).unwrap(),
         user_id: UserId::new("user".into()).unwrap(),
@@ -30,14 +28,14 @@ fn commit(state: &str) -> Commit<Value, Value> {
     let id = InstanceId::new("1".into()).unwrap();
     let task = NewTask {
         id: Uuid::new_v4(),
-        command: Json::from_stored(r#""work""#.into()),
+        command: r#""work""#.into(),
         delay: Duration::ZERO,
         max_attempts: None,
     };
     Commit {
         instance: Instance { owner, id },
         base: None,
-        state: Json::from_stored(state.into()),
+        state: state.into(),
         tasks: vec![task],
         cause: Cause::Unnamed,
     }
@@ -56,14 +54,10 @@ async fn another_process_finds_the_state_and_the_tasks() {
     assert_eq!(outcome, Outcome::Applied);
 
     let reopened = JsonFile::new(&path);
-    let stored = reopened
-        .load::<Value>(&program(), &instance)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = reopened.load(&program(), &instance).await.unwrap().unwrap();
     assert_eq!(stored.state.as_str(), r#"{"count":1}"#);
     let tasks = reopened
-        .claim::<Value>(&program(), 10, Duration::ZERO)
+        .claim(&program(), 10, Duration::ZERO)
         .await
         .unwrap();
     assert_eq!(tasks[0].command.as_str(), r#""work""#);
@@ -92,7 +86,7 @@ async fn a_state_that_is_not_json_is_refused() {
 }
 
 /// Large, so that a change can be interrupted in the middle of a write.
-fn large_commit(id: u64) -> Commit<Value, Value> {
+fn large_commit(id: u64) -> Commit {
     let mut commit = commit(&format!("\"{}\"", "x".repeat(200_000)));
     commit.instance.id = InstanceId::new(id.to_string()).unwrap();
     commit
@@ -113,7 +107,7 @@ async fn a_caller_that_gives_up_halfway_does_not_keep_the_lock() {
         }
     }
 
-    let claim = store.claim::<Value>(&program, 100, Duration::ZERO);
+    let claim = store.claim(&program, 100, Duration::ZERO);
     let tasks = timeout(Duration::from_secs(30), claim).await.unwrap();
     let found = tasks.unwrap().len();
     assert!(found >= stored, "{found} of {stored}");
@@ -137,11 +131,7 @@ fn a_shutdown_in_the_middle_of_changes_ends_and_leaves_a_readable_file() {
         });
         wait.recv_timeout(Duration::from_secs(30)).unwrap();
 
-        let load = async {
-            store
-                .load::<Value>(&program(), &large_commit(0).instance)
-                .await
-        };
+        let load = async { store.load(&program(), &large_commit(0).instance).await };
         Runtime::new().unwrap().block_on(load).unwrap();
     }
 }

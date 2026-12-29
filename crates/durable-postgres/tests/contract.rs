@@ -5,13 +5,12 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Json, Lease, Memory,
-    NewTask, OrgId, Outcome, Owner, ProgramId, Snapshot, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Lease, Memory, NewTask,
+    OrgId, Outcome, Owner, ProgramId, Snapshot, UserId,
 };
 use durable_json::JsonFile;
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::{assert_eq, assert_ne};
-use serde_json::Value;
 use uuid::Uuid;
 
 const LIMITS: Limits = Limits {
@@ -69,7 +68,7 @@ contract! {
     claims_a_delayed_task_only_when_due
     gives_a_task_to_another_worker_when_its_lease_ends
     renewing_extends_a_lease
-    puts_a_task_back
+    reschedules_a_task
     a_commit_completes_its_task
     a_refused_commit_changes_nothing
     finishes_a_task
@@ -91,27 +90,27 @@ fn instance(org: &str, user: &str, id: &str) -> Instance {
     }
 }
 
-fn commit(base: Option<i64>, state: &str) -> Commit<Value, Value> {
+fn commit(base: Option<i64>, state: &str) -> Commit {
     Commit {
         instance: instance("org", "user", "1"),
         base,
-        state: Json::from_stored(state.into()),
+        state: state.into(),
         tasks: Vec::new(),
         cause: Cause::Unnamed,
     }
 }
 
-fn task(command: &str) -> NewTask<Value> {
+fn task(command: &str) -> NewTask {
     NewTask {
         id: Uuid::now_v7(),
-        command: Json::from_stored(command.into()),
+        command: command.into(),
         delay: Duration::ZERO,
         max_attempts: None,
     }
 }
 
 /// Starts the instance of [`commit`] with these tasks.
-async fn queue<D: Driver>(driver: &D, program: &ProgramId, tasks: Vec<NewTask<Value>>) {
+async fn queue<D: Driver>(driver: &D, program: &ProgramId, tasks: Vec<NewTask>) {
     let commit = Commit {
         tasks,
         ..commit(None, "0")
@@ -120,17 +119,18 @@ async fn queue<D: Driver>(driver: &D, program: &ProgramId, tasks: Vec<NewTask<Va
     assert_eq!(outcome, Outcome::Applied);
 }
 
-async fn claim_one<D: Driver>(
-    driver: &D,
-    program: &ProgramId,
-    lease: Duration,
-) -> ClaimedTask<Value> {
+async fn claim_one<D: Driver>(driver: &D, program: &ProgramId, lease: Duration) -> ClaimedTask {
     let mut tasks = driver.claim(program, 10, lease).await.unwrap();
     assert_eq!(tasks.len(), 1);
     tasks.remove(0)
 }
 
-async fn state<D: Driver>(driver: &D, program: &ProgramId) -> Option<Snapshot<Value>> {
+async fn renew<D: Driver>(driver: &D, lease: Lease) -> bool {
+    let renewed = driver.reschedule(lease, LONG, AttemptUse::Counts);
+    renewed.await.unwrap()
+}
+
+async fn state<D: Driver>(driver: &D, program: &ProgramId) -> Option<Snapshot> {
     let instance = instance("org", "user", "1");
     driver.load(program, &instance).await.unwrap()
 }
@@ -176,7 +176,7 @@ async fn takes_a_named_event_once<D: Driver>(driver: &D, program: &ProgramId) {
     let stored = state(driver, program).await.unwrap();
     let repeat = named(Some(stored.version), "2");
     let repeated = driver.commit(program, repeat.clone()).await.unwrap();
-    assert_eq!(repeated, Outcome::Duplicate);
+    assert_eq!(repeated, Outcome::Ignored);
     assert_eq!(state(driver, program).await, Some(stored));
 
     let other = Commit {
@@ -198,7 +198,7 @@ async fn keeps_owners_and_programs_apart<D: Driver>(driver: &D, program: &Progra
         (&other_program, instance("org", "user", "1")),
     ];
     for (n, &(program, ref instance)) in cases.iter().enumerate() {
-        assert_eq!(driver.load::<Value>(program, instance).await.unwrap(), None);
+        assert_eq!(driver.load(program, instance).await.unwrap(), None);
         let commit = Commit {
             instance: instance.clone(),
             tasks: vec![task(&n.to_string())],
@@ -209,14 +209,10 @@ async fn keeps_owners_and_programs_apart<D: Driver>(driver: &D, program: &Progra
     }
 
     for (n, &(program, ref instance)) in cases.iter().enumerate() {
-        let stored = driver
-            .load::<Value>(program, instance)
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = driver.load(program, instance).await.unwrap().unwrap();
         assert_eq!(stored.state.as_str(), n.to_string());
     }
-    let mut claimed = driver.claim::<Value>(program, 10, LONG).await.unwrap();
+    let mut claimed = driver.claim(program, 10, LONG).await.unwrap();
     claimed.sort_by(|a, b| a.command.as_str().cmp(b.command.as_str()));
     let instances: Vec<_> = claimed.into_iter().map(|task| task.instance).collect();
     let expected: Vec<_> = cases[..4].iter().map(|(_, i)| i.clone()).collect();
@@ -234,11 +230,11 @@ async fn claims_each_task_once_in_order<D: Driver>(driver: &D, program: &Program
     let id = first.id;
     queue(driver, program, vec![first, task("2"), task("3")]).await;
 
-    let claimed = driver.claim::<Value>(program, 2, LONG).await.unwrap();
+    let claimed = driver.claim(program, 2, LONG).await.unwrap();
     let expected = ClaimedTask {
         id,
         instance: instance("org", "user", "1"),
-        command: Json::from_stored(r#""\u0000""#.into()),
+        command: r#""\u0000""#.into(),
         attempt: 1,
         max_attempts,
     };
@@ -248,10 +244,7 @@ async fn claims_each_task_once_in_order<D: Driver>(driver: &D, program: &Program
     assert_eq!(claimed.len(), 2);
 
     assert_eq!(claim_one(driver, program, LONG).await.command.as_str(), "3");
-    assert_eq!(
-        driver.claim::<Value>(program, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    assert_eq!(driver.claim(program, 10, LONG).await.unwrap(), Vec::new());
 }
 
 async fn claims_a_delayed_task_only_when_due<D: Driver>(driver: &D, program: &ProgramId) {
@@ -259,10 +252,7 @@ async fn claims_a_delayed_task_only_when_due<D: Driver>(driver: &D, program: &Pr
     let delayed = NewTask { delay, ..task("1") };
     queue(driver, program, vec![delayed]).await;
 
-    assert_eq!(
-        driver.claim::<Value>(program, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    assert_eq!(driver.claim(program, 10, LONG).await.unwrap(), Vec::new());
     tokio::time::sleep(delay).await;
     claim_one(driver, program, LONG).await;
 }
@@ -278,28 +268,24 @@ async fn gives_a_task_to_another_worker_when_its_lease_ends<D: Driver>(
     assert_eq!(second.attempt, 2);
 
     let lease = first.lease();
-    assert!(!driver.renew(lease, LONG).await.unwrap());
     assert!(!driver.finish(lease).await.unwrap());
-    let put_back = driver.put_back(lease, Duration::ZERO, AttemptUse::Counts);
-    assert!(!put_back.await.unwrap());
+    let rescheduled = driver.reschedule(lease, Duration::ZERO, AttemptUse::Counts);
+    assert!(!rescheduled.await.unwrap());
     let late = complete(driver, program, lease).await;
-    assert_eq!(late, Outcome::LeaseLost);
+    assert_eq!(late, Outcome::Ignored);
 
-    assert!(driver.renew(second.lease(), LONG).await.unwrap());
+    assert!(renew(driver, second.lease()).await);
 }
 
 async fn renewing_extends_a_lease<D: Driver>(driver: &D, program: &ProgramId) {
     queue(driver, program, vec![task("1")]).await;
     let task = claim_one(driver, program, Duration::ZERO).await;
 
-    assert!(driver.renew(task.lease(), LONG).await.unwrap());
-    assert_eq!(
-        driver.claim::<Value>(program, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    assert!(renew(driver, task.lease()).await);
+    assert_eq!(driver.claim(program, 10, LONG).await.unwrap(), Vec::new());
 }
 
-async fn puts_a_task_back<D: Driver>(driver: &D, program: &ProgramId) {
+async fn reschedules_a_task<D: Driver>(driver: &D, program: &ProgramId) {
     queue(driver, program, vec![task("1")]).await;
 
     for (attempt, usage) in [
@@ -309,17 +295,14 @@ async fn puts_a_task_back<D: Driver>(driver: &D, program: &ProgramId) {
     ] {
         let task = claim_one(driver, program, LONG).await;
         assert_eq!(task.attempt, attempt);
-        let put_back = driver.put_back(task.lease(), Duration::ZERO, usage);
-        assert!(put_back.await.unwrap());
+        let rescheduled = driver.reschedule(task.lease(), Duration::ZERO, usage);
+        assert!(rescheduled.await.unwrap());
     }
 
     let task = claim_one(driver, program, LONG).await;
-    let put_back = driver.put_back(task.lease(), LONG, AttemptUse::Counts);
-    assert!(put_back.await.unwrap());
-    assert_eq!(
-        driver.claim::<Value>(program, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    let rescheduled = driver.reschedule(task.lease(), LONG, AttemptUse::Counts);
+    assert!(rescheduled.await.unwrap());
+    assert_eq!(driver.claim(program, 10, LONG).await.unwrap(), Vec::new());
 }
 
 /// Commits the outcome of a task, which also queues the task "4".
@@ -341,7 +324,7 @@ async fn a_commit_completes_its_task<D: Driver>(driver: &D, program: &ProgramId)
     assert_eq!(first, Outcome::Applied);
     assert_eq!(state(driver, program).await.unwrap().state.as_str(), "1");
     let repeated = complete(driver, program, lease).await;
-    assert_eq!(repeated, Outcome::LeaseLost);
+    assert_eq!(repeated, Outcome::Ignored);
 
     // The completed task is gone, and the next one is there once.
     assert_eq!(claim_one(driver, program, LONG).await.command.as_str(), "4");
@@ -367,11 +350,8 @@ async fn a_refused_commit_changes_nothing<D: Driver>(driver: &D, program: &Progr
     assert_eq!(conflict, Outcome::Conflict);
 
     assert_eq!(state(driver, program).await, stored);
-    assert_eq!(
-        driver.claim::<Value>(program, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
-    assert!(driver.renew(lease, LONG).await.unwrap());
+    assert_eq!(driver.claim(program, 10, LONG).await.unwrap(), Vec::new());
+    assert!(renew(driver, lease).await);
     let base = stored.map(|s| s.version);
     let retried = driver.commit(program, Commit { base, ..named });
     assert_eq!(retried.await.unwrap(), Outcome::Applied);
@@ -383,10 +363,7 @@ async fn finishes_a_task<D: Driver>(driver: &D, program: &ProgramId) {
 
     assert!(driver.finish(lease).await.unwrap());
     assert!(!driver.finish(lease).await.unwrap());
-    assert_eq!(
-        driver.claim::<Value>(program, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    assert_eq!(driver.claim(program, 10, LONG).await.unwrap(), Vec::new());
 }
 
 async fn concurrent_commits_apply_one_at_a_time<D: Driver>(driver: &D, program: &ProgramId) {
@@ -421,7 +398,7 @@ async fn concurrent_claims_share_no_task<D: Driver>(driver: &D, program: &Progra
         tokio::spawn(async move {
             let mut ids = Vec::new();
             loop {
-                let tasks = driver.claim::<Value>(&program, 3, LONG).await.unwrap();
+                let tasks = driver.claim(&program, 3, LONG).await.unwrap();
                 assert!(tasks.len() <= 3);
                 if tasks.is_empty() {
                     return ids;
