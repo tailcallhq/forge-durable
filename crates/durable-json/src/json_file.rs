@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, ProgramName, Snapshot,
+    AttemptUse, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, ProgramId, Snapshot,
 };
 
 use crate::error::Error;
@@ -42,7 +42,7 @@ impl Driver for JsonFile {
 
     async fn load<S: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         instance: &Instance,
     ) -> Result<Option<Snapshot<S>>, Error> {
         let tables = file::read(&self.path).await?;
@@ -51,7 +51,7 @@ impl Driver for JsonFile {
 
     async fn commit<S: 'static, C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         commit: Commit<S, C>,
     ) -> Result<Outcome, Error> {
         let program = program.clone();
@@ -61,7 +61,7 @@ impl Driver for JsonFile {
 
     async fn claim<C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask<C>>, Error> {

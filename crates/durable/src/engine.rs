@@ -114,7 +114,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
 
             let outcome = self
                 .driver
-                .commit(&self.program.name(), commit)
+                .commit(&self.program.id(), commit)
                 .await
                 .map_err(Error::Driver)?;
             if outcome == Outcome::Conflict {
@@ -132,7 +132,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
         instance: &Instance,
     ) -> Result<Option<Snapshot<P::State>>, Error<D::Error>> {
         self.driver
-            .load(&self.program.name(), instance)
+            .load(&self.program.id(), instance)
             .await
             .map_err(Error::Driver)
     }

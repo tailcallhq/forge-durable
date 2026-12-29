@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Json, Lease, OrgId, Outcome,
-    Owner, ProgramName, Snapshot, UserId,
+    Owner, ProgramId, Snapshot, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -48,7 +48,7 @@ struct StoredTask {
 }
 
 impl Tables {
-    pub fn load<S>(&self, program: &ProgramName, instance: &Instance) -> Option<Snapshot<S>> {
+    pub fn load<S>(&self, program: &ProgramId, instance: &Instance) -> Option<Snapshot<S>> {
         let key = Key::new(program, instance);
         let stored = self.instances.iter().find(|stored| stored.key == key)?;
         Some(Snapshot {
@@ -60,7 +60,7 @@ impl Tables {
     /// Checks everything before it changes anything.
     pub fn commit<S, C>(
         &mut self,
-        program: &ProgramName,
+        program: &ProgramId,
         commit: Commit<S, C>,
     ) -> Result<Outcome, Error> {
         let key = Key::new(program, &commit.instance);
@@ -119,7 +119,7 @@ impl Tables {
 
     pub fn claim<C>(
         &mut self,
-        program: &ProgramName,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask<C>>, Error> {
@@ -175,7 +175,7 @@ impl Tables {
 }
 
 impl Key {
-    fn new(program: &ProgramName, instance: &Instance) -> Self {
+    fn new(program: &ProgramId, instance: &Instance) -> Self {
         Self {
             program: program.as_str().into(),
             org_id: instance.owner.org_id.as_str().into(),

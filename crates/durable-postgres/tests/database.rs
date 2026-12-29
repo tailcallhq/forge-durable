@@ -6,7 +6,7 @@ use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    Cause, Commit, Driver, Instance, InstanceId, Json, OrgId, Outcome, Owner, ProgramName, UserId,
+    Cause, Commit, Driver, Instance, InstanceId, Json, OrgId, Outcome, Owner, ProgramId, UserId,
 };
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -18,8 +18,8 @@ const LIMITS: Limits = Limits {
     max_connections: 1,
 };
 
-fn program() -> ProgramName {
-    ProgramName::new("test-database".into()).unwrap()
+fn program() -> ProgramId {
+    ProgramId::new("test-database".into()).unwrap()
 }
 
 fn url() -> String {

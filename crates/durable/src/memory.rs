@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Json, Lease, Outcome, ProgramName,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Json, Lease, Outcome, ProgramId,
     Snapshot,
 };
 
@@ -22,7 +22,7 @@ pub struct Memory {
 #[derive(Default)]
 struct Tables {
     /// By program and instance.
-    instances: HashMap<(ProgramName, Instance), StoredInstance>,
+    instances: HashMap<(ProgramId, Instance), StoredInstance>,
     tasks: HashMap<Uuid, StoredTask>,
 }
 
@@ -34,7 +34,7 @@ struct StoredInstance {
 }
 
 struct StoredTask {
-    program: ProgramName,
+    program: ProgramId,
     instance: Instance,
     command: String,
     attempts: u32,
@@ -60,7 +60,7 @@ impl Driver for Memory {
 
     async fn load<S: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         instance: &Instance,
     ) -> Result<Option<Snapshot<S>>, Infallible> {
         let key = (program.clone(), instance.clone());
@@ -74,7 +74,7 @@ impl Driver for Memory {
 
     async fn commit<S: 'static, C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         commit: Commit<S, C>,
     ) -> Result<Outcome, Infallible> {
         let key = (program.clone(), commit.instance.clone());
@@ -120,7 +120,7 @@ impl Driver for Memory {
 
     async fn claim<C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask<C>>, Infallible> {

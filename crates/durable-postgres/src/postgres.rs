@@ -7,7 +7,7 @@ use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Json, Lease, OrgId,
-    Outcome, Owner, ProgramName, Snapshot, UserId,
+    Outcome, Owner, ProgramId, Snapshot, UserId,
 };
 use uuid::Uuid;
 
@@ -92,7 +92,7 @@ impl Driver for Postgres {
 
     async fn load<S: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         instance: &Instance,
     ) -> Result<Option<Snapshot<S>>, Error> {
         let (program, org_id, user_id, id) = key(program, instance);
@@ -113,7 +113,7 @@ impl Driver for Postgres {
 
     async fn commit<S: 'static, C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         commit: Commit<S, C>,
     ) -> Result<Outcome, Error> {
         self.database
@@ -126,7 +126,7 @@ impl Driver for Postgres {
 
     async fn claim<C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask<C>>, Error> {
@@ -172,7 +172,7 @@ impl Driver for Postgres {
 
 type Key<'a> = (&'a str, &'a str, &'a str, &'a str);
 
-fn key<'a>(program: &'a ProgramName, instance: &'a Instance) -> Key<'a> {
+fn key<'a>(program: &'a ProgramId, instance: &'a Instance) -> Key<'a> {
     let owner = &instance.owner;
     let (org_id, user_id) = (owner.org_id.as_str(), owner.user_id.as_str());
     (program.as_str(), org_id, user_id, instance.id.as_str())
@@ -182,7 +182,7 @@ fn key<'a>(program: &'a ProgramName, instance: &'a Instance) -> Key<'a> {
 /// transaction normally when the commit does not apply.
 async fn write<S, C>(
     c: &mut AsyncPgConnection,
-    program: &ProgramName,
+    program: &ProgramId,
     commit: &Commit<S, C>,
 ) -> QueryResult<Outcome> {
     let key = key(program, &commit.instance);

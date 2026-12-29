@@ -35,8 +35,8 @@ impl Program for GuessNumber {
     type Event = Event;
     type Command = Command;
 
-    fn name(&self) -> ProgramName {
-        ProgramName::new("guess-number".into()).expect("the name is valid")
+    fn id(&self) -> ProgramId {
+        ProgramId::new("guess-number".into()).expect("the id is valid")
     }
 
     fn update(&self, event: Event, game: Game) -> (Cmd<Command>, Game) {

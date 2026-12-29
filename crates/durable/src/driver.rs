@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::{Instance, Json, ProgramName};
+use crate::{Instance, Json, ProgramId};
 
-/// Where instances and their tasks are stored, apart for each [`ProgramName`]. It
+/// Where instances and their tasks are stored, apart for each [`ProgramId`]. It
 /// never looks into states and commands, and all times are durations on its own clock.
 pub trait Driver: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
@@ -14,7 +14,7 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// Returns `None` for an instance that has had no event yet.
     fn load<S: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         instance: &Instance,
     ) -> impl Future<Output = Result<Option<Snapshot<S>>, Self::Error>> + Send;
 
@@ -22,7 +22,7 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// several other outcomes fit, it returns any of them.
     fn commit<S: 'static, C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         commit: Commit<S, C>,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
 
@@ -30,7 +30,7 @@ pub trait Driver: Clone + Send + Sync + 'static {
     /// attempt for each. No one else gets them before the lease ends.
     fn claim<C: 'static>(
         &self,
-        program: &ProgramName,
+        program: &ProgramId,
         limit: usize,
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<ClaimedTask<C>>, Self::Error>> + Send;

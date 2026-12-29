@@ -7,7 +7,7 @@ use std::thread::{sleep, spawn};
 use std::time::Duration;
 
 use durable::{
-    Cause, Commit, Driver, Instance, InstanceId, Json, NewTask, OrgId, Outcome, Owner, ProgramName,
+    Cause, Commit, Driver, Instance, InstanceId, Json, NewTask, OrgId, Outcome, Owner, ProgramId,
     UserId,
 };
 use durable_json::{Error, JsonFile};
@@ -18,8 +18,8 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-fn program() -> ProgramName {
-    ProgramName::new("test".into()).unwrap()
+fn program() -> ProgramId {
+    ProgramId::new("test".into()).unwrap()
 }
 
 fn commit(state: &str) -> Commit<Value, Value> {

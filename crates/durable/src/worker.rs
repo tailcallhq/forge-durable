@@ -84,7 +84,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     }
 
     async fn start(&self, limit: usize, running: &mut JoinSet<()>) {
-        let program = self.engine.program().name();
+        let program = self.engine.program().id();
         let lease_end = Instant::now() + self.options.lease;
         let claim = self
             .engine

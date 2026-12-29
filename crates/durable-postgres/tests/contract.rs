@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Json, Lease, Memory,
-    NewTask, OrgId, Outcome, Owner, ProgramName, Snapshot, UserId,
+    NewTask, OrgId, Outcome, Owner, ProgramId, Snapshot, UserId,
 };
 use durable_json::JsonFile;
 use durable_postgres::{Limits, Postgres};
@@ -31,7 +31,7 @@ async fn postgres() -> Postgres {
     postgres
 }
 
-/// Defines each test for every driver. Each one gets a program name of its own, which
+/// Defines each test for every driver. Each one gets a program id of its own, which
 /// keeps it apart from other tests and runs in the same database.
 macro_rules! contract {
     ($($test:ident)*) => {
@@ -77,8 +77,8 @@ contract! {
     concurrent_claims_share_no_task
 }
 
-fn program() -> ProgramName {
-    ProgramName::new(format!("test-{}", Uuid::new_v4())).unwrap()
+fn program() -> ProgramId {
+    ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap()
 }
 
 fn instance(org: &str, user: &str, id: &str) -> Instance {
@@ -111,7 +111,7 @@ fn task(command: &str) -> NewTask<Value> {
 }
 
 /// Starts the instance of [`commit`] with these tasks.
-async fn queue<D: Driver>(driver: &D, program: &ProgramName, tasks: Vec<NewTask<Value>>) {
+async fn queue<D: Driver>(driver: &D, program: &ProgramId, tasks: Vec<NewTask<Value>>) {
     let commit = Commit {
         tasks,
         ..commit(None, "0")
@@ -122,7 +122,7 @@ async fn queue<D: Driver>(driver: &D, program: &ProgramName, tasks: Vec<NewTask<
 
 async fn claim_one<D: Driver>(
     driver: &D,
-    program: &ProgramName,
+    program: &ProgramId,
     lease: Duration,
 ) -> ClaimedTask<Value> {
     let mut tasks = driver.claim(program, 10, lease).await.unwrap();
@@ -130,12 +130,12 @@ async fn claim_one<D: Driver>(
     tasks.remove(0)
 }
 
-async fn state<D: Driver>(driver: &D, program: &ProgramName) -> Option<Snapshot<Value>> {
+async fn state<D: Driver>(driver: &D, program: &ProgramId) -> Option<Snapshot<Value>> {
     let instance = instance("org", "user", "1");
     driver.load(program, &instance).await.unwrap()
 }
 
-async fn loads_what_was_committed<D: Driver>(driver: &D, program: &ProgramName) {
+async fn loads_what_was_committed<D: Driver>(driver: &D, program: &ProgramId) {
     assert_eq!(state(driver, program).await, None);
 
     // Kept byte for byte: JSONB would refuse the first and reorder the second.
@@ -150,7 +150,7 @@ async fn loads_what_was_committed<D: Driver>(driver: &D, program: &ProgramName) 
     }
 }
 
-async fn refuses_a_commit_on_an_old_version<D: Driver>(driver: &D, program: &ProgramName) {
+async fn refuses_a_commit_on_an_old_version<D: Driver>(driver: &D, program: &ProgramId) {
     driver.commit(program, commit(None, "1")).await.unwrap();
     let old = state(driver, program).await.unwrap().version;
     driver
@@ -165,7 +165,7 @@ async fn refuses_a_commit_on_an_old_version<D: Driver>(driver: &D, program: &Pro
     assert_eq!(state(driver, program).await.unwrap().state.as_str(), "2");
 }
 
-async fn takes_a_named_event_once<D: Driver>(driver: &D, program: &ProgramName) {
+async fn takes_a_named_event_once<D: Driver>(driver: &D, program: &ProgramId) {
     let named = |base, state: &str| Commit {
         cause: Cause::Named(Uuid::nil()),
         ..commit(base, state)
@@ -188,8 +188,8 @@ async fn takes_a_named_event_once<D: Driver>(driver: &D, program: &ProgramName) 
     assert_eq!(other, Outcome::Applied);
 }
 
-async fn keeps_owners_and_programs_apart<D: Driver>(driver: &D, program: &ProgramName) {
-    let other_program = ProgramName::new(format!("{}-2", program.as_str())).unwrap();
+async fn keeps_owners_and_programs_apart<D: Driver>(driver: &D, program: &ProgramId) {
+    let other_program = ProgramId::new(format!("{}-2", program.as_str())).unwrap();
     let cases = [
         (program, instance("org", "user", "1")),
         (program, instance("org", "user", "2")),
@@ -225,7 +225,7 @@ async fn keeps_owners_and_programs_apart<D: Driver>(driver: &D, program: &Progra
     assert_eq!(other.command.as_str(), "4");
 }
 
-async fn claims_each_task_once_in_order<D: Driver>(driver: &D, program: &ProgramName) {
+async fn claims_each_task_once_in_order<D: Driver>(driver: &D, program: &ProgramId) {
     let max_attempts = NonZeroU32::new(1);
     let first = NewTask {
         max_attempts,
@@ -254,7 +254,7 @@ async fn claims_each_task_once_in_order<D: Driver>(driver: &D, program: &Program
     );
 }
 
-async fn claims_a_delayed_task_only_when_due<D: Driver>(driver: &D, program: &ProgramName) {
+async fn claims_a_delayed_task_only_when_due<D: Driver>(driver: &D, program: &ProgramId) {
     let delay = Duration::from_millis(300);
     let delayed = NewTask { delay, ..task("1") };
     queue(driver, program, vec![delayed]).await;
@@ -269,7 +269,7 @@ async fn claims_a_delayed_task_only_when_due<D: Driver>(driver: &D, program: &Pr
 
 async fn gives_a_task_to_another_worker_when_its_lease_ends<D: Driver>(
     driver: &D,
-    program: &ProgramName,
+    program: &ProgramId,
 ) {
     queue(driver, program, vec![task("1")]).await;
     let first = claim_one(driver, program, Duration::ZERO).await;
@@ -288,7 +288,7 @@ async fn gives_a_task_to_another_worker_when_its_lease_ends<D: Driver>(
     assert!(driver.renew(second.lease(), LONG).await.unwrap());
 }
 
-async fn renewing_extends_a_lease<D: Driver>(driver: &D, program: &ProgramName) {
+async fn renewing_extends_a_lease<D: Driver>(driver: &D, program: &ProgramId) {
     queue(driver, program, vec![task("1")]).await;
     let task = claim_one(driver, program, Duration::ZERO).await;
 
@@ -299,7 +299,7 @@ async fn renewing_extends_a_lease<D: Driver>(driver: &D, program: &ProgramName) 
     );
 }
 
-async fn puts_a_task_back<D: Driver>(driver: &D, program: &ProgramName) {
+async fn puts_a_task_back<D: Driver>(driver: &D, program: &ProgramId) {
     queue(driver, program, vec![task("1")]).await;
 
     for (attempt, usage) in [
@@ -323,7 +323,7 @@ async fn puts_a_task_back<D: Driver>(driver: &D, program: &ProgramName) {
 }
 
 /// Commits the outcome of a task, which also queues the task "4".
-async fn complete<D: Driver>(driver: &D, program: &ProgramName, lease: Lease) -> Outcome {
+async fn complete<D: Driver>(driver: &D, program: &ProgramId, lease: Lease) -> Outcome {
     let base = state(driver, program).await.map(|s| s.version);
     let commit = Commit {
         cause: Cause::Task(lease),
@@ -333,7 +333,7 @@ async fn complete<D: Driver>(driver: &D, program: &ProgramName, lease: Lease) ->
     driver.commit(program, commit).await.unwrap()
 }
 
-async fn a_commit_completes_its_task<D: Driver>(driver: &D, program: &ProgramName) {
+async fn a_commit_completes_its_task<D: Driver>(driver: &D, program: &ProgramId) {
     queue(driver, program, vec![task("1")]).await;
     let lease = claim_one(driver, program, Duration::ZERO).await.lease();
 
@@ -347,7 +347,7 @@ async fn a_commit_completes_its_task<D: Driver>(driver: &D, program: &ProgramNam
     assert_eq!(claim_one(driver, program, LONG).await.command.as_str(), "4");
 }
 
-async fn a_refused_commit_changes_nothing<D: Driver>(driver: &D, program: &ProgramName) {
+async fn a_refused_commit_changes_nothing<D: Driver>(driver: &D, program: &ProgramId) {
     queue(driver, program, vec![task("1")]).await;
     let stored = state(driver, program).await;
     let lease = claim_one(driver, program, LONG).await.lease();
@@ -377,7 +377,7 @@ async fn a_refused_commit_changes_nothing<D: Driver>(driver: &D, program: &Progr
     assert_eq!(retried.await.unwrap(), Outcome::Applied);
 }
 
-async fn finishes_a_task<D: Driver>(driver: &D, program: &ProgramName) {
+async fn finishes_a_task<D: Driver>(driver: &D, program: &ProgramId) {
     queue(driver, program, vec![task("1")]).await;
     let lease = claim_one(driver, program, Duration::ZERO).await.lease();
 
@@ -389,7 +389,7 @@ async fn finishes_a_task<D: Driver>(driver: &D, program: &ProgramName) {
     );
 }
 
-async fn concurrent_commits_apply_one_at_a_time<D: Driver>(driver: &D, program: &ProgramName) {
+async fn concurrent_commits_apply_one_at_a_time<D: Driver>(driver: &D, program: &ProgramId) {
     // The first round creates the instance, the second updates it.
     for _ in 0..2 {
         let base = state(driver, program).await.map(|s| s.version);
@@ -411,7 +411,7 @@ async fn concurrent_commits_apply_one_at_a_time<D: Driver>(driver: &D, program: 
     }
 }
 
-async fn concurrent_claims_share_no_task<D: Driver>(driver: &D, program: &ProgramName) {
+async fn concurrent_claims_share_no_task<D: Driver>(driver: &D, program: &ProgramId) {
     let tasks: Vec<_> = (0..50).map(|n| task(&n.to_string())).collect();
     let mut expected: Vec<_> = tasks.iter().map(|task| task.id).collect();
     queue(driver, program, tasks).await;

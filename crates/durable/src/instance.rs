@@ -39,7 +39,7 @@ macro_rules! id {
 id!(OrgId);
 id!(UserId);
 id!(InstanceId);
-id!(ProgramName);
+id!(ProgramId);
 
 #[cfg(test)]
 mod tests {
@@ -59,12 +59,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_invalid_program_name() {
-        let name = ProgramName::new("guess-number".into()).unwrap();
-        assert_eq!(name.as_str(), "guess-number");
-        let too_long = "a".repeat(ProgramName::MAX_CHARS + 1);
-        for name in ["", "guess number", "guess\n", &too_long] {
-            assert_eq!(ProgramName::new(name.into()), None, "{name:?}");
+    fn rejects_an_invalid_program_id() {
+        let id = ProgramId::new("guess-number".into()).unwrap();
+        assert_eq!(id.as_str(), "guess-number");
+        let too_long = "a".repeat(ProgramId::MAX_CHARS + 1);
+        for id in ["", "guess number", "guess\n", &too_long] {
+            assert_eq!(ProgramId::new(id.into()), None, "{id:?}");
         }
     }
 }
