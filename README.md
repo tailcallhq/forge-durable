@@ -82,13 +82,13 @@ impl Program for GuessNumber {
 }
 ```
 
-A handler does the I/O. It performs one command and returns an event:
+A handler does the I/O. It performs one command and dispatches any number of events:
 
 ```rust
 impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
 
-    async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
+    async fn handle(&self, task: Task<Command>, ctx: &mut Context<Event>) -> io::Result<()> {
         let event = match task.command {
             Command::Say(message) => {
                 println!("{message}");
@@ -107,7 +107,8 @@ impl Handler<GuessNumber> for GameHandler {
                 Event::Exited
             }
         };
-        Ok(Some(event))
+        ctx.dispatch(event);
+        Ok(())
     }
 }
 ```

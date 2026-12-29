@@ -43,12 +43,39 @@ pub trait Handler<P: Program>: Send + Sync + 'static {
     /// Only for failures worth retrying. Report a permanent one as an event.
     type Error: std::error::Error + Send;
 
-    /// May run again for the same task unless it is limited to one attempt, so its
-    /// side effects should be idempotent by [`Task::id`]. `None` reports nothing.
+    /// Reports what happened through [`Context::dispatch`]. May run again for the same
+    /// task unless it is limited to one attempt, so its side effects should be
+    /// idempotent by [`Task::id`].
     fn handle(
         &self,
         task: Task<P::Command>,
-    ) -> impl Future<Output = Result<Option<P::Event>, Self::Error>> + Send;
+        ctx: &mut Context<P::Event>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// Collects the events of one attempt at a command. They are applied together once the
+/// attempt succeeds: all of them exactly once, or none if it fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context<E> {
+    events: Vec<E>,
+}
+
+impl<E> Default for Context<E> {
+    fn default() -> Self {
+        Self { events: Vec::new() }
+    }
+}
+
+impl<E> Context<E> {
+    /// Adds an event for the instance of the task. Call it as often as needed, or not
+    /// at all: the program gets the events in this order.
+    pub fn dispatch(&mut self, event: E) {
+        self.events.push(event);
+    }
+
+    pub fn events(&self) -> &[E] {
+        &self.events
+    }
 }
 
 /// One attempt at a command.

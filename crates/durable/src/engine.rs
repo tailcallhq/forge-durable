@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::{Cause, Commit, Driver, Error, Instance, NewTask, Outcome, Program, Snapshot};
+use crate::{Cause, Cmd, Commit, Driver, Error, Instance, NewTask, Outcome, Program, Snapshot};
 
 /// Applies events to the instances of a program. Any number of processes can do so at
 /// once. It runs no commands: for that, start a [`crate::Worker`].
@@ -58,7 +58,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
     /// once the outcome is stored. After an error it may be stored too, so to try
     /// again safely, use [`Self::send_once`].
     pub async fn send(&self, instance: &Instance, event: P::Event) -> Result<(), Error<D::Error>> {
-        self.apply(instance, event, Cause::Unnamed).await?;
+        self.apply(instance, &[event], Cause::Unnamed).await?;
         Ok(())
     }
 
@@ -70,28 +70,35 @@ impl<P: Program, D: Driver> Engine<P, D> {
         event_id: Uuid,
         event: P::Event,
     ) -> Result<(), Error<D::Error>> {
-        self.apply(instance, event, Cause::Named(event_id)).await?;
+        let cause = Cause::Named(event_id);
+        self.apply(instance, &[event], cause).await?;
         Ok(())
     }
 
-    /// Never returns [`Outcome::Conflict`]: it starts over from the new state. Each
-    /// conflict means that another event got through, so there is always progress.
+    /// Applies the events in order and in one commit. Never returns
+    /// [`Outcome::Conflict`]: it starts over from the new state. Each conflict means
+    /// that another commit got through, so there is always progress.
     pub async fn apply(
         &self,
         instance: &Instance,
-        event: P::Event,
+        events: &[P::Event],
         cause: Cause,
     ) -> Result<Outcome, Error<D::Error>> {
         loop {
-            let (base, state) = match self.load(instance).await? {
+            let (base, mut state) = match self.load(instance).await? {
                 Some(snapshot) => {
                     let state = serde_json::from_str(&snapshot.state).map_err(Error::Decode)?;
                     (Some(snapshot.version), state)
                 }
                 None => (None, P::State::default()),
             };
-            let (cmd, state) = self.program.update(event.clone(), state);
-            let tasks = cmd
+            let mut cmds = Vec::new();
+            for event in events {
+                let (cmd, next) = self.program.update(event.clone(), state);
+                cmds.push(cmd);
+                state = next;
+            }
+            let tasks = Cmd::batch(cmds)
                 .calls()
                 .iter()
                 .map(|call| {

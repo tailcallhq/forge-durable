@@ -8,7 +8,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Driver, Engine, Error, Failure, Handler, Lease, Program, Task,
+    AttemptUse, Cause, ClaimedTask, Context, Driver, Engine, Error, Failure, Handler, Lease,
+    Program, Task,
 };
 
 /// The binary fills these in from its config.
@@ -121,15 +122,17 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
         if task.attempt > max_attempts {
             let event = self.engine.program().failed(command, Failure::Interrupted);
-            return self.finish(task, Some(event)).await;
+            return self.finish(task, &[event]).await;
         }
 
-        let handled = self.handler.handle(Task {
+        let mut ctx = Context::default();
+        let attempt = Task {
             id: task.id,
             instance: task.instance.clone(),
             attempt: task.attempt,
             command,
-        });
+        };
+        let handled = self.handler.handle(attempt, &mut ctx);
         let result = tokio::select! {
             biased;
             result = handled => result,
@@ -139,7 +142,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             }
         };
         match result {
-            Ok(event) => self.finish(task, event).await,
+            Ok(()) => self.finish(task, ctx.events()).await,
             Err(error) => {
                 log_error(task, &error, "an attempt at a task failed");
                 if task.attempt < max_attempts {
@@ -149,7 +152,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
                 let failure = Failure::Failed(error.to_string());
                 let command = serde_json::from_str(&task.command).map_err(Error::Decode)?;
                 let event = self.engine.program().failed(command, failure);
-                self.finish(task, Some(event)).await
+                self.finish(task, &[event]).await
             }
         }
     }
@@ -175,23 +178,16 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
 
     /// Tries for the length of a lease, so that a short outage does not throw away
     /// work that is done. Repeating is safe, as a stored result ends the lease.
-    async fn finish(
-        &self,
-        task: &ClaimedTask,
-        event: Option<P::Event>,
-    ) -> Result<(), Error<D::Error>> {
+    async fn finish(&self, task: &ClaimedTask, events: &[P::Event]) -> Result<(), Error<D::Error>> {
         let deadline = Instant::now() + self.options.lease;
         loop {
-            let result = match &event {
-                Some(event) => {
-                    let cause = Cause::Task(task.lease());
-                    let applied = self.engine.apply(&task.instance, event.clone(), cause);
-                    applied.await.map(|_| ())
-                }
-                None => {
-                    let finished = self.engine.driver().finish(task.lease());
-                    finished.await.map(|_| ()).map_err(Error::Driver)
-                }
+            let result = if events.is_empty() {
+                let finished = self.engine.driver().finish(task.lease());
+                finished.await.map(|_| ()).map_err(Error::Driver)
+            } else {
+                let cause = Cause::Task(task.lease());
+                let applied = self.engine.apply(&task.instance, events, cause);
+                applied.await.map(|_| ())
             };
             match result {
                 Err(error) if Instant::now() < deadline => {

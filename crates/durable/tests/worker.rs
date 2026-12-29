@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, ClaimedTask, Cmd, Commit, Driver, Engine, Failure, Handler, Instance, InstanceId,
-    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Snapshot, Task, UserId, Worker,
-    WorkerOptions,
+    AttemptUse, ClaimedTask, Cmd, Commit, Context, Driver, Engine, Failure, Handler, Instance,
+    InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Snapshot, Task, UserId,
+    Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
@@ -78,7 +78,7 @@ struct Actor {
 impl Handler<Recorder> for Actor {
     type Error = io::Error;
 
-    async fn handle(&self, task: Task<String>) -> Result<Option<Event>, io::Error> {
+    async fn handle(&self, task: Task<String>, ctx: &mut Context<Event>) -> io::Result<()> {
         let (command, seconds) = (task.command, self.start.elapsed().as_secs());
         self.attempts
             .lock()
@@ -87,11 +87,22 @@ impl Handler<Recorder> for Actor {
         match command.as_str() {
             "fail" => return Err(io::Error::other(format!("no luck {}", task.attempt))),
             "panic" => panic!("simulated crash"),
-            "silent" => return Ok(None),
+            "silent" => return Ok(()),
+            "steps" => {
+                ctx.dispatch(Event::Done("one>next".into()));
+                ctx.dispatch(Event::Done("two".into()));
+            }
+            "fail once" => {
+                ctx.dispatch(Event::Done(format!("try {}", task.attempt)));
+                if task.attempt == 1 {
+                    return Err(io::Error::other("no luck"));
+                }
+            }
             "slow" => sleep(Duration::from_secs(100)).await,
             _ => {}
         }
-        Ok(Some(Event::Done(command)))
+        ctx.dispatch(Event::Done(command));
+        Ok(())
     }
 }
 
@@ -326,6 +337,34 @@ async fn a_command_without_an_event_is_done_too() {
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["silent at 0s"]);
     setup.assert_state(&[]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_can_dispatch_several_events() {
+    let setup = Setup::new();
+    setup.start(run("steps")).await;
+    setup.worker(pending());
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["steps at 0s", "next at 0s"]);
+    let expected = ["one>next done", "two done", "steps done", "next done"];
+    setup.assert_state(&expected).await;
+
+    // One commit each for the start, for all events of `steps`, and for `next`.
+    let driver = setup.engine.driver();
+    let snapshot = driver.load(&Recorder.id(), &instance()).await.unwrap();
+    assert_eq!(snapshot.unwrap().version, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_attempt_dispatches_nothing() {
+    let setup = Setup::new();
+    setup.start(run("fail once")).await;
+    setup.worker(pending());
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["fail once at 0s", "fail once at 10s"]);
+    setup.assert_state(&["try 2 done", "fail once done"]).await;
 }
 
 #[tokio::test(start_paused = true)]
