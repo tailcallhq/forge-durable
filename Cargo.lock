@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "agent-loop"
+version = "0.1.0"
+dependencies = [
+ "durable",
+ "durable-json",
+ "pretty_assertions",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"

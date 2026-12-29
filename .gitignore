@@ -1,2 +1,4 @@
 /target
 /guess-number.json*
+/agent-loop.json*
+/agent-loop-files/

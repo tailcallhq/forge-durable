@@ -132,6 +132,8 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
 
 A command can run more than once, for example after a crash, so make its side effects safe to repeat or limit it with `Cmd::max_attempts(1)`.
 
+A second example, [`agent-loop`](crates/agent-loop/README.md), runs four LLM agents with tools at the same time.
+
 ## Stores
 
 | Crate | Store | Use it for |
