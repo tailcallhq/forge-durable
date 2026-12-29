@@ -28,7 +28,7 @@ fn url() -> String {
 }
 
 async fn claim(postgres: &Postgres) -> Result<(), Error> {
-    let claimed = postgres.claim(&program(), 1, Duration::ZERO).await?;
+    let claimed = postgres.claim(&program(), 1, 1, Duration::ZERO).await?;
     assert_eq!(claimed, Vec::new());
     Ok(())
 }

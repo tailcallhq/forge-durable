@@ -1,3 +1,4 @@
+use std::mem;
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,9 @@ struct StoredTask {
     /// When it may be claimed, in milliseconds since 1970: after its delay, or once
     /// the current lease ends.
     due_at: u64,
+    /// Whether `due_at` is the end of a lease. Older files do not say.
+    #[serde(default)]
+    leased: bool,
 }
 
 impl Tables {
@@ -84,6 +88,7 @@ impl Tables {
                     attempts: 0,
                     max_attempts: task.max_attempts,
                     due_at: from_now(task.delay),
+                    leased: false,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -117,6 +122,7 @@ impl Tables {
         &mut self,
         program: &ProgramId,
         limit: usize,
+        max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
         let now = from_now(Duration::ZERO);
@@ -126,9 +132,11 @@ impl Tables {
             .filter(|task| task.instance.program == program.as_str() && task.due_at <= now)
             .collect();
         due.sort_by_key(|task| (task.due_at, task.id));
-        due.into_iter()
-            .take(limit)
+        let (leftovers, others): (Vec<_>, Vec<_>) = due.into_iter().partition(|task| task.leased);
+        let due = leftovers.into_iter().take(max_leftovers).chain(others);
+        due.take(limit)
             .map(|task| {
+                let leftover = mem::replace(&mut task.leased, true);
                 task.attempts += 1;
                 task.due_at = from_now(lease);
                 Ok(ClaimedTask {
@@ -140,6 +148,7 @@ impl Tables {
                     command: task.command.get().to_owned(),
                     attempt: task.attempts,
                     max_attempts: task.max_attempts,
+                    leftover,
                 })
             })
             .collect()
@@ -151,6 +160,7 @@ impl Tables {
         };
         let task = &mut self.tasks[index];
         task.due_at = from_now(delay);
+        task.leased = attempt == AttemptUse::Continues;
         if attempt == AttemptUse::Unused {
             task.attempts -= 1;
         }

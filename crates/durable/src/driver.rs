@@ -27,12 +27,14 @@ pub trait Driver: Clone + Send + Sync + 'static {
         commit: Commit,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
 
-    /// Leases up to `limit` tasks that are due, longest due first, and counts an
-    /// attempt for each. No one else gets them before the lease ends.
+    /// Leases up to `limit` tasks that are due, longest due first, and counts an attempt
+    /// for each. No one else gets them before the lease ends. Leftovers come before all
+    /// others, but no more than `max_leftovers`: see [`ClaimedTask::leftover`].
     fn claim(
         &self,
         program: &ProgramId,
         limit: usize,
+        max_leftovers: usize,
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<ClaimedTask>, Self::Error>> + Send;
 
@@ -105,6 +107,9 @@ pub struct ClaimedTask {
     /// Which attempt this is, starting at 1.
     pub attempt: u32,
     pub max_attempts: Option<NonZeroU32>,
+    /// Whether an earlier lease on it ended, as after a crash or a deploy. A task that was
+    /// rescheduled to try again later is not a leftover.
+    pub leftover: bool,
 }
 
 impl ClaimedTask {
@@ -124,9 +129,13 @@ pub struct Lease {
     pub attempt: u32,
 }
 
-/// Whether the current attempt counts towards the maximum.
+/// What becomes of the current attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptUse {
+    /// It goes on: this renews the lease. If that ends, the task is a
+    /// [leftover](ClaimedTask::leftover).
+    Continues,
+    /// It is over, and counts towards the maximum.
     Counts,
     /// Takes the attempt back, as the command never started. This ends the lease.
     Unused,

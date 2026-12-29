@@ -59,10 +59,11 @@ impl Driver for JsonFile {
         &self,
         program: &ProgramId,
         limit: usize,
+        max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
         let program = program.clone();
-        self.update(move |tables| tables.claim(&program, limit, lease))
+        self.update(move |tables| tables.claim(&program, limit, max_leftovers, lease))
             .await
     }
 

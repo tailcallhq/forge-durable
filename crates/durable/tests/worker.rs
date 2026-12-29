@@ -22,6 +22,8 @@ const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(2).unwrap(),
     lease: Duration::from_secs(30),
     poll_interval: Duration::from_secs(1),
+    takeover_interval: Duration::ZERO,
+    takeover_jitter: Duration::ZERO,
     max_attempts: NonZeroU32::new(4).unwrap(),
     min_backoff: Duration::from_secs(10),
     max_backoff: Duration::from_secs(25),
@@ -143,9 +145,11 @@ impl Driver for Unreliable {
         &self,
         program: &ProgramId,
         limit: usize,
+        max_leftovers: usize,
         lease: Duration,
     ) -> io::Result<Vec<ClaimedTask>> {
-        Ok(self.up()?.claim(program, limit, lease).await.unwrap())
+        let claimed = self.up()?.claim(program, limit, max_leftovers, lease);
+        Ok(claimed.await.unwrap())
     }
 
     async fn reschedule(
@@ -179,11 +183,19 @@ impl Setup {
 
     /// A worker that runs until the shutdown completes.
     fn worker(&self, shutdown: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        self.worker_with(OPTIONS, shutdown)
+    }
+
+    fn worker_with(
+        &self,
+        options: WorkerOptions,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> JoinHandle<()> {
         let actor = Actor {
             start: self.start,
             attempts: self.attempts.clone(),
         };
-        let worker = Worker::new(self.engine.clone(), actor, OPTIONS);
+        let worker = Worker::new(self.engine.clone(), actor, options);
         tokio::spawn(async move { worker.run(shutdown).await })
     }
 
@@ -209,7 +221,7 @@ impl Setup {
     async fn assert_no_tasks_left(&self) {
         sleep(Duration::from_secs(1_000)).await;
         let id = Recorder.id();
-        let tasks = self.engine.driver().claim(&id, 1, OPTIONS.lease);
+        let tasks = self.engine.driver().claim(&id, 1, 1, OPTIONS.lease);
         assert_eq!(tasks.await.unwrap(), Vec::new());
     }
 }
@@ -320,6 +332,118 @@ async fn another_worker_takes_over_after_a_crash() {
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["slow at 0s", "slow at 30s"]);
     setup.assert_state(&["slow done"]).await;
+}
+
+/// Leaves four tasks behind whose leases end at 30 s.
+async fn crash_with_four_tasks(setup: &Setup) {
+    setup.start(Cmd::batch(["slow"; 4].map(run))).await;
+    let crashed = setup.worker_with(PACED, pending());
+    seconds(5).await;
+    crashed.abort();
+    setup.assert_attempts(&["slow at 0s"; 4]);
+    setup.attempts.lock().unwrap().clear();
+}
+
+const PACED: WorkerOptions = WorkerOptions {
+    concurrency: NonZeroUsize::new(10).unwrap(),
+    takeover_interval: Duration::from_secs(7),
+    ..OPTIONS
+};
+
+#[tokio::test(start_paused = true)]
+async fn takes_over_leftover_tasks_one_at_a_time() {
+    let setup = Setup::new();
+    crash_with_four_tasks(&setup).await;
+    setup.worker_with(PACED, pending());
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["slow at 30s", "slow at 37s", "slow at 44s", "slow at 51s"]);
+    setup.assert_state(&["slow done"; 4]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_takeover_does_not_wait_for_the_next_poll() {
+    let setup = Setup::new();
+    crash_with_four_tasks(&setup).await;
+    let options = WorkerOptions {
+        poll_interval: Duration::from_secs(20),
+        ..PACED
+    };
+    setup.worker_with(options, pending());
+
+    // It looks at 5 s, 25 s and 45 s, and after that whenever it may take one over.
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["slow at 45s", "slow at 52s", "slow at 59s", "slow at 66s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn takes_over_all_at_once_without_an_interval() {
+    let setup = Setup::new();
+    crash_with_four_tasks(&setup).await;
+    let options = WorkerOptions {
+        takeover_interval: Duration::ZERO,
+        takeover_jitter: Duration::from_secs(100),
+        ..PACED
+    };
+    setup.worker_with(options, pending());
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["slow at 30s"; 4]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_tasks_and_retries_do_not_wait_for_leftover_tasks() {
+    let setup = Setup::new();
+    crash_with_four_tasks(&setup).await;
+    setup.worker_with(PACED, pending());
+
+    seconds(26).await;
+    let cmds = ["a", "b", "fail once"].map(run);
+    setup.start(Cmd::batch(cmds)).await;
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&[
+        "slow at 30s",
+        "a at 31s",
+        "b at 31s",
+        "fail once at 31s",
+        "slow at 37s",
+        "fail once at 41s",
+        "slow at 44s",
+        "slow at 51s",
+    ]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_jitter_only_makes_a_takeover_later() {
+    let mut waits = Vec::new();
+    for _ in 0..20 {
+        let setup = Setup::new();
+        crash_with_four_tasks(&setup).await;
+        let options = WorkerOptions {
+            takeover_jitter: Duration::from_secs(5),
+            ..PACED
+        };
+        setup.worker_with(options, pending());
+        setup.assert_no_tasks_left().await;
+
+        let attempts = setup.attempts.lock().unwrap();
+        let starts: Vec<u64> = attempts
+            .iter()
+            .map(|attempt| {
+                let start = attempt.strip_prefix("slow at ").unwrap();
+                start.strip_suffix('s').unwrap().parse().unwrap()
+            })
+            .collect();
+        assert_eq!(starts.len(), 4);
+        assert_eq!(starts[0], 30);
+        waits.extend(starts.windows(2).map(|pair| pair[1] - pair[0]));
+    }
+    // The starts are in whole seconds, so a wait can seem up to one second off.
+    assert!(
+        waits.iter().all(|wait| (6..=13).contains(wait)),
+        "{waits:?}"
+    );
+    assert!(waits.iter().any(|wait| *wait != waits[0]), "{waits:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -518,7 +642,7 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
 
     seconds(OPTIONS.max_backoff.as_secs()).await;
     let id = newer.program().id();
-    let claimed = newer.driver().claim(&id, 1, OPTIONS.lease);
+    let claimed = newer.driver().claim(&id, 1, 1, OPTIONS.lease);
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));

@@ -57,7 +57,7 @@ async fn another_process_finds_the_state_and_the_tasks() {
     let stored = reopened.load(&program(), &instance).await.unwrap().unwrap();
     assert_eq!(stored.state.as_str(), r#"{"count":1}"#);
     let tasks = reopened
-        .claim(&program(), 10, Duration::ZERO)
+        .claim(&program(), 10, 10, Duration::ZERO)
         .await
         .unwrap();
     assert_eq!(tasks[0].command.as_str(), r#""work""#);
@@ -107,7 +107,7 @@ async fn a_caller_that_gives_up_halfway_does_not_keep_the_lock() {
         }
     }
 
-    let claim = store.claim(&program, 100, Duration::ZERO);
+    let claim = store.claim(&program, 100, 100, Duration::ZERO);
     let tasks = timeout(Duration::from_secs(30), claim).await.unwrap();
     let found = tasks.unwrap().len();
     assert!(found >= stored, "{found} of {stored}");

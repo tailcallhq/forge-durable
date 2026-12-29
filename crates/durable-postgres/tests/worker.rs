@@ -23,6 +23,8 @@ const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(4).unwrap(),
     lease: Duration::from_millis(500),
     poll_interval: Duration::from_millis(20),
+    takeover_interval: Duration::from_millis(20),
+    takeover_jitter: Duration::from_millis(10),
     max_attempts: NonZeroU32::new(3).unwrap(),
     min_backoff: Duration::from_millis(10),
     max_backoff: Duration::from_millis(50),
