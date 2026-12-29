@@ -4,14 +4,15 @@ mod console;
 mod program;
 
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use durable::{Engine, Error, Instance, InstanceId, OrgId, Owner, UserId, Worker, WorkerOptions};
 use durable_json::JsonFile;
-use tokio::time::sleep;
+use tokio::sync::Notify;
 
 use crate::console::Console;
-use crate::program::{Event, Game, GuessNumber};
+use crate::program::{Event, GuessNumber};
 
 const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::MIN,
@@ -30,24 +31,11 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     tracing_subscriber::fmt().init();
 
     let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
-    let game = game();
-    engine.send(&game, Event::Started).await?;
+    engine.send(&game(), Event::Started).await?;
 
-    let worker = Worker::new(engine.clone(), Console::new(), OPTIONS);
-    let mut result = Ok(());
-    worker
-        .run(async { result = over(&engine, &game).await })
-        .await;
-    result
-}
-
-async fn over(
-    engine: &Engine<GuessNumber, JsonFile>,
-    game: &Instance,
-) -> Result<(), Error<durable_json::Error>> {
-    while engine.state(game).await? != Some(Game::Over) {
-        sleep(Duration::from_millis(100)).await;
-    }
+    let exit = Arc::new(Notify::new());
+    let worker = Worker::new(engine, Console::new(exit.clone()), OPTIONS);
+    worker.run(exit.notified()).await;
     Ok(())
 }
 

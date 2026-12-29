@@ -15,24 +15,32 @@ pub enum Game {
         name: String,
         number: u32,
     },
+    Telling {
+        name: String,
+    },
     Deciding {
         name: String,
     },
+    Leaving,
     Over,
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
     Started,
+    Said,
     Answered(String),
     Picked(u32),
     Left,
+    Exited,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Command {
+    Say(String),
     Ask(String),
     PickNumber,
+    Exit,
 }
 
 impl Program for GuessNumber {
@@ -63,15 +71,19 @@ impl Program for GuessNumber {
                         return (again, Game::Guessing { name, number });
                     }
                 };
-                let question = format!("{result}\nDo you want to continue, {name}? (y/n)");
-                (ask(question), Game::Deciding { name })
+                (Cmd::run(Command::Say(result)), Game::Telling { name })
             }
+            (Event::Said, Game::Telling { name }) => (
+                ask(format!("Do you want to continue, {name}? (y/n)")),
+                Game::Deciding { name },
+            ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
-                "n" => (Cmd::none(), Game::Over),
+                "n" => (Cmd::run(Command::Exit), Game::Leaving),
                 _ => (ask("Please answer y or n:"), Game::Deciding { name }),
             },
-            (Event::Left, _) => (Cmd::none(), Game::Over),
+            (Event::Left, _) => (Cmd::run(Command::Exit), Game::Leaving),
+            (Event::Exited, Game::Leaving) => (Cmd::none(), Game::Over),
             // Such as a start while a game is running: it goes on where it was.
             (_, game) => (Cmd::none(), game),
         }
@@ -108,10 +120,21 @@ mod tests {
             ("3", "You guessed right, Ada!"),
             ("4", "You guessed wrong, Ada! The number was: 3"),
         ] {
-            let question = format!("{result}\nDo you want to continue, Ada? (y/n)");
-            let expected = (ask(question), Game::Deciding { name: name.clone() });
-            assert_eq!(answer(guess, guessing()), expected);
+            let say = Cmd::run(Command::Say(result.into()));
+            let telling = Game::Telling { name: name.clone() };
+            assert_eq!(answer(guess, guessing()), (say, telling));
         }
+    }
+
+    #[test]
+    fn asks_to_continue_once_the_result_is_said() {
+        let telling = Game::Telling { name: "Ada".into() };
+        let deciding = Game::Deciding { name: "Ada".into() };
+        let question = ask("Do you want to continue, Ada? (y/n)");
+        assert_eq!(
+            GuessNumber.update(Event::Said, telling),
+            (question, deciding)
+        );
     }
 
     #[test]
@@ -126,9 +149,19 @@ mod tests {
         let picking = Game::Picking { name: "Ada".into() };
         let pick = Cmd::run(Command::PickNumber);
         assert_eq!(answer("y", deciding()), (pick, picking));
-        assert_eq!(answer("n", deciding()), (Cmd::none(), Game::Over));
+        let exit = Cmd::run(Command::Exit);
+        assert_eq!(answer("n", deciding()), (exit, Game::Leaving));
         let again = ask("Please answer y or n:");
         assert_eq!(answer("maybe", deciding()), (again, deciding()));
+    }
+
+    #[test]
+    fn is_over_once_the_player_has_left() {
+        let exit = Cmd::run(Command::Exit);
+        let left = GuessNumber.update(Event::Left, guessing());
+        assert_eq!(left, (exit, Game::Leaving));
+        let over = GuessNumber.update(Event::Exited, Game::Leaving);
+        assert_eq!(over, (Cmd::none(), Game::Over));
     }
 
     #[test]
