@@ -88,7 +88,7 @@ A handler does the I/O. It performs one command and dispatches any number of eve
 impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
 
-    async fn handle(&self, task: Task<Command>, ctx: &Context<Event>) -> io::Result<()> {
+    async fn handle(&self, ctx: &Context<Event>, task: Task<Command>) -> io::Result<()> {
         let event = match task.command {
             Command::Say(message) => {
                 println!("{message}");

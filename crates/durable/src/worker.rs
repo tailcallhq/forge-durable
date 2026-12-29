@@ -136,7 +136,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             attempt: task.attempt,
             command,
         };
-        let handled = self.handler.handle(attempt, &ctx);
+        let handled = self.handler.handle(&ctx, attempt);
         let (result, last_events) = tokio::select! {
             biased;
             performed = self.perform(task, handled, events) => performed?,

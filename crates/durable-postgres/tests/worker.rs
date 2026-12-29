@@ -85,7 +85,7 @@ struct Multiply;
 impl Handler<Squares> for Multiply {
     type Error = Infallible;
 
-    async fn handle(&self, task: Task<Square>, ctx: &Context<Event>) -> Result<(), Infallible> {
+    async fn handle(&self, ctx: &Context<Event>, task: Task<Square>) -> Result<(), Infallible> {
         let Square(n) = task.command;
         // The first attempt at every fifth one is never heard of again.
         if n % 5 == 0 && task.attempt == 1 {

@@ -78,7 +78,7 @@ struct Actor {
 impl Handler<Recorder> for Actor {
     type Error = io::Error;
 
-    async fn handle(&self, task: Task<String>, ctx: &Context<Event>) -> io::Result<()> {
+    async fn handle(&self, ctx: &Context<Event>, task: Task<String>) -> io::Result<()> {
         let (command, seconds) = (task.command, self.start.elapsed().as_secs());
         self.attempts
             .lock()

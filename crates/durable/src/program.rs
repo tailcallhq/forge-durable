@@ -49,8 +49,8 @@ pub trait Handler<P: Program>: Send + Sync + 'static {
     /// idempotent by [`Task::id`].
     fn handle(
         &self,
-        task: Task<P::Command>,
         ctx: &Context<P::Event>,
+        task: Task<P::Command>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
