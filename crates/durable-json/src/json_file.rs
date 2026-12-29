@@ -15,23 +15,25 @@ use crate::tables::Tables;
 #[derive(Clone)]
 pub struct JsonFile {
     path: Arc<Path>,
+    lock_retry: Duration,
 }
 
 impl JsonFile {
     /// Creates the file with the first change, but not its directory. Two more files
-    /// appear beside it, which end in `.lock` and `.new`.
-    pub fn new(path: impl Into<PathBuf>) -> Self {
+    /// appear beside it, which end in `.lock` and `.new`. While someone else has the
+    /// lock, it tries again after each `lock_retry`.
+    pub fn new(path: impl Into<PathBuf>, lock_retry: Duration) -> Self {
         let path = path.into().into();
-        Self { path }
+        Self { path, lock_retry }
     }
 
     async fn update<T: Send + 'static>(
         &self,
         change: impl FnOnce(&mut Tables) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let path = self.path.clone();
+        let (path, lock_retry) = (self.path.clone(), self.lock_retry);
         // A task goes on when the caller is dropped, so no change stops halfway.
-        tokio::spawn(async move { file::update(&path, change).await })
+        tokio::spawn(async move { file::update(&path, lock_retry, change).await })
             .await
             .expect("a change does not panic")
     }
