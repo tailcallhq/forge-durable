@@ -22,6 +22,10 @@ impl Handler<GuessNumber> for Console {
 
     async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
         let event = match task.command {
+            Command::Say(message) => {
+                println!("{message}");
+                Event::Said
+            }
             Command::Ask(question) => {
                 println!("{question}");
                 match self.input.lock().await.next_line().await? {

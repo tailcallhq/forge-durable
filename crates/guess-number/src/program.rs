@@ -15,6 +15,9 @@ pub enum Game {
         name: String,
         number: u32,
     },
+    Telling {
+        name: String,
+    },
     Deciding {
         name: String,
     },
@@ -24,6 +27,7 @@ pub enum Game {
 #[derive(Debug, Clone)]
 pub enum Event {
     Started,
+    Said,
     Answered(String),
     Picked(u32),
     Left,
@@ -31,6 +35,7 @@ pub enum Event {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum Command {
+    Say(String),
     Ask(String),
     PickNumber,
 }
@@ -63,9 +68,12 @@ impl Program for GuessNumber {
                         return (again, Game::Guessing { name, number });
                     }
                 };
-                let question = format!("{result}\nDo you want to continue, {name}? (y/n)");
-                (ask(question), Game::Deciding { name })
+                (Cmd::run(Command::Say(result)), Game::Telling { name })
             }
+            (Event::Said, Game::Telling { name }) => (
+                ask(format!("Do you want to continue, {name}? (y/n)")),
+                Game::Deciding { name },
+            ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
                 "n" => (Cmd::none(), Game::Over),
@@ -108,10 +116,21 @@ mod tests {
             ("3", "You guessed right, Ada!"),
             ("4", "You guessed wrong, Ada! The number was: 3"),
         ] {
-            let question = format!("{result}\nDo you want to continue, Ada? (y/n)");
-            let expected = (ask(question), Game::Deciding { name: name.clone() });
-            assert_eq!(answer(guess, guessing()), expected);
+            let say = Cmd::run(Command::Say(result.into()));
+            let telling = Game::Telling { name: name.clone() };
+            assert_eq!(answer(guess, guessing()), (say, telling));
         }
+    }
+
+    #[test]
+    fn asks_to_continue_once_the_result_is_said() {
+        let telling = Game::Telling { name: "Ada".into() };
+        let deciding = Game::Deciding { name: "Ada".into() };
+        let question = ask("Do you want to continue, Ada? (y/n)");
+        assert_eq!(
+            GuessNumber.update(Event::Said, telling),
+            (question, deciding)
+        );
     }
 
     #[test]

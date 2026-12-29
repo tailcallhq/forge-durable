@@ -58,9 +58,12 @@ impl Program for GuessNumber {
                         return (again, Game::Guessing { name, number });
                     }
                 };
-                let question = format!("{result}\nDo you want to continue, {name}? (y/n)");
-                (ask(question), Game::Deciding { name })
+                (Cmd::run(Command::Say(result)), Game::Telling { name })
             }
+            (Event::Said, Game::Telling { name }) => (
+                ask(format!("Do you want to continue, {name}? (y/n)")),
+                Game::Deciding { name },
+            ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
                 "n" => (Cmd::none(), Game::Over),
@@ -86,6 +89,10 @@ impl Handler<GuessNumber> for Console {
 
     async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
         let event = match task.command {
+            Command::Say(message) => {
+                println!("{message}");
+                Event::Said
+            }
             Command::Ask(question) => {
                 println!("{question}");
                 match self.input.lock().await.next_line().await? {
