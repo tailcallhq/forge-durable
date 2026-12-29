@@ -2,6 +2,7 @@ use std::future::Future;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
 use crate::{Cmd, Instance, ProgramId};
@@ -49,32 +50,31 @@ pub trait Handler<P: Program>: Send + Sync + 'static {
     fn handle(
         &self,
         task: Task<P::Command>,
-        ctx: &mut Context<P::Event>,
+        ctx: &Context<P::Event>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// Collects the events of one attempt at a command. They are applied together once the
-/// attempt succeeds: all of them exactly once, or none if it fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Passes events from a running [`Handler`] to the program. Each is applied as soon as
+/// possible, so it stays applied if the attempt fails later, and the next attempt may
+/// dispatch it again.
+#[derive(Debug)]
 pub struct Context<E> {
-    events: Vec<E>,
-}
-
-impl<E> Default for Context<E> {
-    fn default() -> Self {
-        Self { events: Vec::new() }
-    }
+    events: UnboundedSender<E>,
 }
 
 impl<E> Context<E> {
-    /// Adds an event for the instance of the task. Call it as often as needed, or not
-    /// at all: the program gets the events in this order.
-    pub fn dispatch(&mut self, event: E) {
-        self.events.push(event);
+    /// The receiver gets the events that are dispatched. The worker creates one for
+    /// each attempt, so you need this only to test a handler.
+    pub fn channel() -> (Self, UnboundedReceiver<E>) {
+        let (events, receiver) = unbounded_channel();
+        (Self { events }, receiver)
     }
 
-    pub fn events(&self) -> &[E] {
-        &self.events
+    /// Reports an event for the instance of the task, and does not wait until it is
+    /// applied. The program gets the events of an attempt in this order.
+    pub fn dispatch(&self, event: E) {
+        // Fails only without a receiver: then nobody wants the event.
+        let _ = self.events.send(event);
     }
 }
 

@@ -6,14 +6,15 @@ The [README](../README.md) has an example to start from.
 
 1. `Engine` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
 2. A `Worker` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
-3. The events that the handler dispatches go through step 1 together, in order, and the same commit removes the task. So each result is applied exactly once.
+3. The events that the handler dispatches go through step 1 in order, while it still runs. The commit that removes the task also applies the events that are left when the handler returns.
 
 If a process dies, its leases end and other workers take over. Any number of processes can send events and run workers.
 
 ## What a program can rely on
 
 - **A command runs at least once.** It repeats after an error, and after a crash that hit before the result was stored. Make its side effects idempotent by `Task::id`, which stays the same. For a command that is not safe to repeat, use `Cmd::max_attempts(1)`: it then never starts twice.
-- **The events of an attempt count together.** `Context::dispatch` only collects them. The program gets all of them once the handler returns `Ok`, and none if it fails, so a repeat does not apply any twice. To report progress of a long command, split it into several.
+- **Events arrive while the command runs.** An event that is applied stays applied, also if the attempt fails later. The next attempt may dispatch it again, so let `update` ignore a repeat, for example by a position in the event.
+- **The last events are applied exactly once.** That holds for events that a handler dispatches right before it returns `Ok`, with no `.await` in between. A handler with a single result gets this without any effort.
 - **No failure is silent.** Once a command is out of attempts, `Program::failed` turns it into an event. `Failure::Interrupted` means that nobody knows how far the last attempt got.
 - **Commands run concurrently and in no fixed order.** To run them one after another, return the next one from the update that handles the first result.
 - **`Cmd::after` is a durable timer.** There is no way to cancel a command. Let `update` ignore an event that comes too late.

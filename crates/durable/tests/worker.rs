@@ -78,7 +78,7 @@ struct Actor {
 impl Handler<Recorder> for Actor {
     type Error = io::Error;
 
-    async fn handle(&self, task: Task<String>, ctx: &mut Context<Event>) -> io::Result<()> {
+    async fn handle(&self, task: Task<String>, ctx: &Context<Event>) -> io::Result<()> {
         let (command, seconds) = (task.command, self.start.elapsed().as_secs());
         self.attempts
             .lock()
@@ -97,6 +97,12 @@ impl Handler<Recorder> for Actor {
                 if task.attempt == 1 {
                     return Err(io::Error::other("no luck"));
                 }
+            }
+            "stream" => {
+                ctx.dispatch(Event::Done("begin>next".into()));
+                sleep(Duration::from_secs(50)).await;
+                ctx.dispatch(Event::Done("middle".into()));
+                sleep(Duration::from_secs(50)).await;
             }
             "slow" => sleep(Duration::from_secs(100)).await,
             _ => {}
@@ -350,21 +356,77 @@ async fn a_command_can_dispatch_several_events() {
     let expected = ["one>next done", "two done", "steps done", "next done"];
     setup.assert_state(&expected).await;
 
-    // One commit each for the start, for all events of `steps`, and for `next`.
+    // One commit each for the start, for `next`, and for all events of `steps`, which
+    // returns without waiting after them.
     let driver = setup.engine.driver();
     let snapshot = driver.load(&Recorder.id(), &instance()).await.unwrap();
     assert_eq!(snapshot.unwrap().version, 3);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_attempt_dispatches_nothing() {
+async fn events_are_applied_while_the_command_runs() {
+    let setup = Setup::new();
+    setup.start(run("stream")).await;
+    setup.worker(pending());
+
+    seconds(1).await;
+    setup.assert_attempts(&["stream at 0s", "next at 0s"]);
+    setup.assert_state(&["begin>next done", "next done"]).await;
+    seconds(50).await;
+    let expected = ["begin>next done", "next done", "middle done"];
+    setup.assert_state(&expected).await;
+
+    setup.assert_no_tasks_left().await;
+    let expected = [&expected[..], &["stream done"]].concat();
+    setup.assert_state(&expected).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_events_survive_a_crash_and_can_repeat() {
+    let setup = Setup::new();
+    setup.start(run("stream")).await;
+    let crashed = setup.worker(pending());
+    seconds(5).await;
+    crashed.abort();
+    setup.assert_state(&["begin>next done", "next done"]).await;
+    setup.worker(pending());
+
+    setup.assert_no_tasks_left().await;
+    let again = ["begin>next done", "next done", "middle done", "stream done"];
+    let expected = [&again[..2], &again[..]].concat();
+    setup.assert_state(&expected).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_wait_for_a_short_outage_while_the_command_runs() {
+    let setup = Setup::new();
+    setup.start(run("stream")).await;
+    setup.worker(pending());
+
+    // The event at 50 s comes during the outage, the end at 100 s after it.
+    seconds(45).await;
+    setup.set_down(true);
+    seconds(10).await;
+    setup.set_down(false);
+    seconds(5).await;
+    let expected = ["begin>next done", "next done", "middle done"];
+    setup.assert_state(&expected).await;
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["stream at 0s", "next at 0s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_events_of_a_failed_attempt_count() {
     let setup = Setup::new();
     setup.start(run("fail once")).await;
     setup.worker(pending());
 
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["fail once at 0s", "fail once at 10s"]);
-    setup.assert_state(&["try 2 done", "fail once done"]).await;
+    setup
+        .assert_state(&["try 1 done", "try 2 done", "fail once done"])
+        .await;
 }
 
 #[tokio::test(start_paused = true)]

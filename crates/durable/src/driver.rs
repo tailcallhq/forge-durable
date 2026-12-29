@@ -57,7 +57,7 @@ pub struct Snapshot {
     pub state: String,
 }
 
-/// The effect of one event, or of all events that one task reported.
+/// The effect of one event, or of several that are applied together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
     pub instance: Instance,

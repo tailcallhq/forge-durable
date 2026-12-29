@@ -23,7 +23,7 @@ impl GameHandler {
 impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
 
-    async fn handle(&self, task: Task<Command>, ctx: &mut Context<Event>) -> io::Result<()> {
+    async fn handle(&self, task: Task<Command>, ctx: &Context<Event>) -> io::Result<()> {
         let event = match task.command {
             Command::Say(message) => {
                 println!("{message}");
