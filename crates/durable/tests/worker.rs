@@ -114,42 +114,30 @@ impl Unreliable {
 impl Driver for Unreliable {
     type Error = io::Error;
 
-    async fn load<S: 'static>(
-        &self,
-        program: &ProgramId,
-        instance: &Instance,
-    ) -> io::Result<Option<Snapshot<S>>> {
+    async fn load(&self, program: &ProgramId, instance: &Instance) -> io::Result<Option<Snapshot>> {
         Ok(self.up()?.load(program, instance).await.unwrap())
     }
 
-    async fn commit<S: 'static, C: 'static>(
-        &self,
-        program: &ProgramId,
-        commit: Commit<S, C>,
-    ) -> io::Result<Outcome> {
+    async fn commit(&self, program: &ProgramId, commit: Commit) -> io::Result<Outcome> {
         Ok(self.up()?.commit(program, commit).await.unwrap())
     }
 
-    async fn claim<C: 'static>(
+    async fn claim(
         &self,
         program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> io::Result<Vec<ClaimedTask<C>>> {
+    ) -> io::Result<Vec<ClaimedTask>> {
         Ok(self.up()?.claim(program, limit, lease).await.unwrap())
     }
 
-    async fn renew(&self, lease: Lease, duration: Duration) -> io::Result<bool> {
-        Ok(self.up()?.renew(lease, duration).await.unwrap())
-    }
-
-    async fn put_back(
+    async fn reschedule(
         &self,
         lease: Lease,
         delay: Duration,
         attempt: AttemptUse,
     ) -> io::Result<bool> {
-        Ok(self.up()?.put_back(lease, delay, attempt).await.unwrap())
+        Ok(self.up()?.reschedule(lease, delay, attempt).await.unwrap())
     }
 
     async fn finish(&self, lease: Lease) -> io::Result<bool> {
@@ -204,7 +192,7 @@ impl Setup {
     async fn assert_no_tasks_left(&self) {
         sleep(Duration::from_secs(1_000)).await;
         let id = Recorder.id();
-        let tasks = self.engine.driver().claim::<String>(&id, 1, OPTIONS.lease);
+        let tasks = self.engine.driver().claim(&id, 1, OPTIONS.lease);
         assert_eq!(tasks.await.unwrap(), Vec::new());
     }
 }
@@ -429,7 +417,7 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
 
     seconds(OPTIONS.max_backoff.as_secs()).await;
     let id = newer.program().id();
-    let claimed = newer.driver().claim::<u32>(&id, 1, OPTIONS.lease);
+    let claimed = newer.driver().claim(&id, 1, OPTIONS.lease);
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));

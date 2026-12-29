@@ -19,7 +19,6 @@ uuid.workspace = true
 durable-json.workspace = true
 pretty_assertions.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 uuid = { workspace = true, features = ["v4"] }

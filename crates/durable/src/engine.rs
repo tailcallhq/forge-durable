@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::{Cause, Commit, Driver, Error, Instance, Json, NewTask, Outcome, Program, Snapshot};
+use crate::{Cause, Commit, Driver, Error, Instance, NewTask, Outcome, Program, Snapshot};
 
 /// Applies events to the instances of a program. Any number of processes can do so at
 /// once. It runs no commands: for that, start a [`crate::Worker`].
@@ -50,7 +50,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
     pub async fn state(&self, instance: &Instance) -> Result<Option<P::State>, Error<D::Error>> {
         let snapshot = self.load(instance).await?;
         snapshot
-            .map(|s| s.state.decode().map_err(Error::Decode))
+            .map(|s| serde_json::from_str(&s.state).map_err(Error::Decode))
             .transpose()
     }
 
@@ -85,7 +85,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
         loop {
             let (base, state) = match self.load(instance).await? {
                 Some(snapshot) => {
-                    let state = snapshot.state.decode().map_err(Error::Decode)?;
+                    let state = serde_json::from_str(&snapshot.state).map_err(Error::Decode)?;
                     (Some(snapshot.version), state)
                 }
                 None => (None, P::State::default()),
@@ -97,7 +97,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
                 .map(|call| {
                     Ok(NewTask {
                         id: Uuid::now_v7(),
-                        command: Json::encode(&call.command).map_err(Error::Encode)?,
+                        command: serde_json::to_string(&call.command).map_err(Error::Encode)?,
                         delay: call.after,
                         max_attempts: call.max_attempts,
                     })
@@ -107,7 +107,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
             let commit = Commit {
                 instance: instance.clone(),
                 base,
-                state: Json::encode(&state).map_err(Error::Encode)?,
+                state: serde_json::to_string(&state).map_err(Error::Encode)?,
                 tasks,
                 cause,
             };
@@ -127,10 +127,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
         }
     }
 
-    async fn load(
-        &self,
-        instance: &Instance,
-    ) -> Result<Option<Snapshot<P::State>>, Error<D::Error>> {
+    async fn load(&self, instance: &Instance) -> Result<Option<Snapshot>, Error<D::Error>> {
         self.driver
             .load(&self.program.id(), instance)
             .await

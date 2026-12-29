@@ -4,47 +4,42 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::{Instance, Json, ProgramId};
+use crate::{Instance, ProgramId};
 
-/// Where instances and their tasks are stored, apart for each [`ProgramId`]. It
-/// never looks into states and commands, and all times are durations on its own clock.
+/// Where instances and their tasks are stored, apart for each [`ProgramId`]. States
+/// and commands are JSON text, which it returns as it was, and all times are durations
+/// on its own clock.
 pub trait Driver: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Returns `None` for an instance that has had no event yet.
-    fn load<S: 'static>(
+    fn load(
         &self,
         program: &ProgramId,
         instance: &Instance,
-    ) -> impl Future<Output = Result<Option<Snapshot<S>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Snapshot>, Self::Error>> + Send;
 
     /// Stores all of the commit, or nothing unless it is [`Outcome::Applied`]. If
     /// several other outcomes fit, it returns any of them.
-    fn commit<S: 'static, C: 'static>(
+    fn commit(
         &self,
         program: &ProgramId,
-        commit: Commit<S, C>,
+        commit: Commit,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
 
     /// Leases up to `limit` tasks that are due, longest due first, and counts an
     /// attempt for each. No one else gets them before the lease ends.
-    fn claim<C: 'static>(
+    fn claim(
         &self,
         program: &ProgramId,
         limit: usize,
         lease: Duration,
-    ) -> impl Future<Output = Result<Vec<ClaimedTask<C>>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<ClaimedTask>, Self::Error>> + Send;
 
-    /// Makes the lease end this long from now. Like the methods below, it returns
-    /// whether the lease was still held, and changes nothing if not.
-    fn renew(
-        &self,
-        lease: Lease,
-        duration: Duration,
-    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
-
-    /// Ends the lease and keeps the task for another attempt after the delay.
-    fn put_back(
+    /// Makes the task due this long from now: to renew the lease while the command
+    /// runs, or to try again later. Like [`Self::finish`], it returns whether the lease
+    /// was still held, and changes nothing if not.
+    fn reschedule(
         &self,
         lease: Lease,
         delay: Duration,
@@ -56,20 +51,20 @@ pub trait Driver: Clone + Send + Sync + 'static {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot<S> {
+pub struct Snapshot {
     /// Differs for every commit to the instance.
     pub version: i64,
-    pub state: Json<S>,
+    pub state: String,
 }
 
 /// The effect of one event.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Commit<S, C> {
+pub struct Commit {
     pub instance: Instance,
     /// The version that the new state is based on: `None` if there was no instance.
     pub base: Option<i64>,
-    pub state: Json<S>,
-    pub tasks: Vec<NewTask<C>>,
+    pub state: String,
+    pub tasks: Vec<NewTask>,
     pub cause: Cause,
 }
 
@@ -89,31 +84,30 @@ pub enum Outcome {
     Applied,
     /// The instance no longer has the version of [`Commit::base`].
     Conflict,
-    /// The instance already had an event with the id of [`Cause::Named`].
-    Duplicate,
-    /// Someone else has the task of [`Cause::Task`], or it is done.
-    LeaseLost,
+    /// The [`Cause`] no longer counts: the instance already had an event with this id,
+    /// or the lease on the task is lost.
+    Ignored,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewTask<C> {
+pub struct NewTask {
     pub id: Uuid,
-    pub command: Json<C>,
+    pub command: String,
     pub delay: Duration,
     pub max_attempts: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimedTask<C> {
+pub struct ClaimedTask {
     pub id: Uuid,
     pub instance: Instance,
-    pub command: Json<C>,
+    pub command: String,
     /// Which attempt this is, starting at 1.
     pub attempt: u32,
     pub max_attempts: Option<NonZeroU32>,
 }
 
-impl<C> ClaimedTask<C> {
+impl ClaimedTask {
     pub fn lease(&self) -> Lease {
         Lease {
             task_id: self.id,
@@ -122,18 +116,18 @@ impl<C> ClaimedTask<C> {
     }
 }
 
-/// Held until the task is claimed again, put back or removed. The attempt tells the
-/// holder from an earlier one that is still running.
+/// Held until the task is claimed again or removed, or its attempt is taken back. The
+/// attempt tells the holder from an earlier one that is still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lease {
     pub task_id: Uuid,
     pub attempt: u32,
 }
 
-/// Whether an attempt that was put back counts towards the maximum.
+/// Whether the current attempt counts towards the maximum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptUse {
     Counts,
-    /// The command never started.
+    /// Takes the attempt back, as the command never started. This ends the lease.
     Unused,
 }
