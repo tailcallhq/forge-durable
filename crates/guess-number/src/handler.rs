@@ -1,27 +1,34 @@
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use durable::{Handler, Task};
+use durable::{Handler, Instance, InstanceId, OrgId, Owner, Seed, Task, UserId};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin, stdin};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 
 use crate::program::{Command, Event, GuessNumber};
 
 pub struct GameHandler {
+    started: AtomicBool,
     input: Mutex<Lines<BufReader<Stdin>>>,
-    exit: Arc<Notify>,
 }
 
 impl GameHandler {
-    /// Notifies `exit` when the player wants to leave.
-    pub fn new(exit: Arc<Notify>) -> Self {
-        let input = Mutex::new(BufReader::new(stdin()).lines());
-        Self { input, exit }
+    pub fn new() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            input: Mutex::new(BufReader::new(stdin()).lines()),
+        }
     }
 }
 
 impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
+
+    async fn seed(&self) -> io::Result<Option<Seed<Event>>> {
+        // One game, and then no more events.
+        let started = self.started.swap(true, Ordering::Relaxed);
+        Ok((!started).then(|| Seed::sequence(game(), Event::Started)))
+    }
 
     async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
         let event = match task.command {
@@ -37,11 +44,17 @@ impl Handler<GuessNumber> for GameHandler {
                 }
             }
             Command::PickNumber => Event::Picked(rand::random_range(1..=5)),
-            Command::Exit => {
-                self.exit.notify_one();
-                Event::Exited
-            }
         };
         Ok(Some(event))
     }
+}
+
+/// There is only one game. A service would have one for each player.
+fn game() -> Instance {
+    let owner = Owner {
+        org_id: OrgId::new("example".into()).expect("a valid id"),
+        user_id: UserId::new("player".into()).expect("a valid id"),
+    };
+    let id = InstanceId::new("game".into()).expect("a valid id");
+    Instance { owner, id }
 }

@@ -73,6 +73,8 @@ contract! {
     a_commit_completes_its_task
     a_refused_commit_changes_nothing
     finishes_a_task
+    knows_whether_tasks_are_left
+    a_leased_task_is_left_until_it_is_finished
     concurrent_commits_apply_one_at_a_time
     concurrent_claims_share_no_task
 }
@@ -380,6 +382,46 @@ async fn finishes_a_task<D: Driver>(driver: &D, program: &Named) {
     assert!(driver.finish(lease).await.unwrap());
     assert!(!driver.finish(lease).await.unwrap());
     assert_eq!(driver.claim(program, 10, LONG).await.unwrap(), Vec::new());
+}
+
+async fn knows_whether_tasks_are_left<D: Driver>(driver: &D, program: &Named) {
+    let ours = instance("org", "user", "1");
+    let others = [
+        instance("org", "user", "2"),
+        instance("org", "other", "1"),
+        instance("other", "user", "1"),
+    ];
+    assert!(!driver.has_tasks(program, None).await.unwrap());
+
+    let delayed = NewTask {
+        delay: LONG,
+        ..task("1")
+    };
+    queue(driver, program, vec![task("0"), delayed]).await;
+    let lease = claim_one(driver, program, LONG).await.lease();
+    assert!(driver.finish(lease).await.unwrap());
+    // Only the delayed one is left.
+    assert!(driver.has_tasks(program, Some(&ours)).await.unwrap());
+    assert!(driver.has_tasks(program, None).await.unwrap());
+    for other in &others {
+        assert!(!driver.has_tasks(program, Some(other)).await.unwrap());
+    }
+    let other_program = Named(format!("{}-other", program.0));
+    assert!(!driver.has_tasks(&other_program, None).await.unwrap());
+    let elsewhere = driver.has_tasks(&other_program, Some(&ours)).await;
+    assert!(!elsewhere.unwrap());
+}
+
+async fn a_leased_task_is_left_until_it_is_finished<D: Driver>(driver: &D, program: &Named) {
+    let ours = instance("org", "user", "1");
+    queue(driver, program, vec![task("1")]).await;
+    let lease = claim_one(driver, program, LONG).await.lease();
+    assert!(driver.has_tasks(program, Some(&ours)).await.unwrap());
+    assert!(driver.has_tasks(program, None).await.unwrap());
+
+    assert!(driver.finish(lease).await.unwrap());
+    assert!(!driver.has_tasks(program, Some(&ours)).await.unwrap());
+    assert!(!driver.has_tasks(program, None).await.unwrap());
 }
 
 async fn concurrent_commits_apply_one_at_a_time<D: Driver>(driver: &D, program: &Named) {

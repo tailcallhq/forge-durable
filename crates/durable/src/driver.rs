@@ -35,6 +35,14 @@ pub trait Driver: Clone + Send + Sync + 'static {
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<ClaimedTask<P::Command>>, Self::Error>> + Send;
 
+    /// Whether any tasks are left, also delayed and leased ones: of this instance, or
+    /// of the whole program if `None`.
+    fn has_tasks<P: Program>(
+        &self,
+        program: &P,
+        instance: Option<&Instance>,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
+
     /// Makes the lease end this long from now. Like the methods below, it returns
     /// whether the lease was still held, and changes nothing if not.
     fn renew(

@@ -4,11 +4,13 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::task::JoinSet;
+use tokio::sync::Notify;
+use tokio::task::{JoinSet, yield_now};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Driver, Engine, Error, Failure, Handler, Lease, Program, Task,
+    AttemptUse, Cause, ClaimedTask, Driver, Engine, Error, Execution, Failure, Handler, Instance,
+    Lease, Program, Seed, Task,
 };
 
 /// The binary fills these in from its config.
@@ -29,12 +31,14 @@ pub struct WorkerOptions {
     pub max_backoff: Duration,
 }
 
-/// Runs the queued commands of a program and applies the events that come out. Run as
-/// many as you like, in any process.
+/// Applies the events that the handler reads, runs the queued commands of a program, and
+/// applies the events that come out. Run as many as you like, in any process.
 pub struct Worker<P, D, H> {
     engine: Engine<P, D>,
     handler: Arc<H>,
     options: WorkerOptions,
+    /// Told each time that this worker is done with a task.
+    ended: Arc<Notify>,
 }
 
 impl<P, D: Clone, H> Clone for Worker<P, D, H> {
@@ -43,6 +47,7 @@ impl<P, D: Clone, H> Clone for Worker<P, D, H> {
             engine: self.engine.clone(),
             handler: self.handler.clone(),
             options: self.options,
+            ended: self.ended.clone(),
         }
     }
 }
@@ -54,13 +59,16 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             engine,
             handler: Arc::new(handler),
             options,
+            ended: Arc::new(Notify::new()),
         }
     }
 
-    /// Works until `shutdown` completes, and then finishes what it has started. To
-    /// stop at once, drop the future: other workers take over when the leases end.
+    /// Works until the handler has no more events and no tasks are left, or until
+    /// `shutdown` completes, and then finishes the commands it has started. To stop at
+    /// once, drop the future: other workers take over when the leases end.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = pin!(shutdown);
+        let mut seeding = pin!(self.seed());
         let mut running = JoinSet::new();
         loop {
             // Created before the claim, so that it also sees a task queued during it.
@@ -73,6 +81,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             tokio::select! {
                 biased;
                 () = &mut shutdown => break,
+                () = &mut seeding => break,
                 Some(ended) = running.join_next() => log_panic(ended),
                 () = queued, if has_room => {}
                 () = sleep(self.options.poll_interval), if has_room => {}
@@ -80,6 +89,64 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         }
         while let Some(ended) = running.join_next().await {
             log_panic(ended);
+        }
+    }
+
+    /// Starts an execution for each event that the handler reads. Returns once there are
+    /// no more events, and no tasks of the program.
+    async fn seed(&self) {
+        let read = || self.handler.seed();
+        while let Some(seed) = self.retry("could not read an event", read).await {
+            let Seed {
+                id,
+                instance,
+                event,
+                execution,
+            } = seed;
+            let store = || self.engine.send_once(&instance, id, event.clone());
+            self.retry("could not store an event", store).await;
+            match execution {
+                // Lets commands start, also if reading and storing never wait.
+                Execution::Parallel => yield_now().await,
+                Execution::Sequence => self.wait_for_tasks(Some(&instance)).await,
+            }
+        }
+        self.wait_for_tasks(None).await;
+    }
+
+    async fn wait_for_tasks(&self, instance: Option<&Instance>) {
+        loop {
+            // Created before the check, so that it also sees a task that ends during it.
+            let ended = self.ended.notified();
+            let (driver, program) = (self.engine.driver(), self.engine.program());
+            let check = || driver.has_tasks(program, instance);
+            if !self.retry("could not check for tasks", check).await {
+                return;
+            }
+            tokio::select! {
+                () = ended => {}
+                () = sleep(self.options.poll_interval) => {}
+            }
+        }
+    }
+
+    /// Never gives up, so that no event gets lost.
+    async fn retry<T, E: std::error::Error, F: Future<Output = Result<T, E>>>(
+        &self,
+        message: &str,
+        mut action: impl FnMut() -> F,
+    ) -> T {
+        let mut attempt = 1;
+        loop {
+            match action().await {
+                Ok(value) => return value,
+                Err(error) => {
+                    let program = self.engine.program().name();
+                    tracing::warn!(program, attempt, ?error, "{message}");
+                }
+            }
+            sleep(self.backoff(attempt)).await;
+            attempt = attempt.saturating_add(1);
         }
     }
 
@@ -98,6 +165,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
                         if let Err(error) = worker.process(&task, lease_end).await {
                             log_error(&task, &error, "could not store the result of a task");
                         }
+                        worker.ended.notify_waiters();
                     });
                 }
             }

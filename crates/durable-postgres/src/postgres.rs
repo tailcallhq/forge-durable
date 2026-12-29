@@ -138,6 +138,30 @@ impl Driver for Postgres {
         rows.into_iter().map(ClaimedTask::try_from).collect()
     }
 
+    async fn has_tasks<P: Program>(
+        &self,
+        program: &P,
+        instance: Option<&Instance>,
+    ) -> Result<bool, Error> {
+        let found = match instance {
+            Some(instance) => {
+                let (program, org_id, user_id, id) = key(program.name(), instance);
+                let query = sql_query(include_str!("../sql/has_instance_tasks.sql"))
+                    .bind::<Text, _>(program)
+                    .bind::<Text, _>(org_id)
+                    .bind::<Text, _>(user_id)
+                    .bind::<Text, _>(id);
+                self.database.run(async |c| query.execute(c).await).await?
+            }
+            None => {
+                let query =
+                    sql_query(include_str!("../sql/has_tasks.sql")).bind::<Text, _>(program.name());
+                self.database.run(async |c| query.execute(c).await).await?
+            }
+        };
+        Ok(found > 0)
+    }
+
     async fn renew(&self, lease: Lease, duration: Duration) -> Result<bool, Error> {
         self.put_back(lease, duration, AttemptUse::Counts).await
     }

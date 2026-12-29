@@ -66,11 +66,10 @@ impl Program for GuessNumber {
             ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
-                "n" => (Cmd::run(Command::Exit), Game::Leaving),
+                "n" => (Cmd::none(), Game::Over),
                 _ => (ask("Please answer y or n:"), Game::Deciding { name }),
             },
-            (Event::Left, _) => (Cmd::run(Command::Exit), Game::Leaving),
-            (Event::Exited, Game::Leaving) => (Cmd::none(), Game::Over),
+            (Event::Left, _) => (Cmd::none(), Game::Over),
             // Such as a start while a game is running: it goes on where it was.
             (_, game) => (Cmd::none(), game),
         }
@@ -82,11 +81,17 @@ impl Program for GuessNumber {
 }
 ```
 
-A handler does the I/O. It performs one command and returns an event:
+A handler does the I/O. `seed` reads the events that start everything, here only one. `handle` performs one command and returns an event:
 
 ```rust
 impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
+
+    async fn seed(&self) -> io::Result<Option<Seed<Event>>> {
+        // One game, and then no more events.
+        let started = self.started.swap(true, Ordering::Relaxed);
+        Ok((!started).then(|| Seed::sequence(game(), Event::Started)))
+    }
 
     async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
         let event = match task.command {
@@ -102,31 +107,24 @@ impl Handler<GuessNumber> for GameHandler {
                 }
             }
             Command::PickNumber => Event::Picked(rand::random_range(1..=5)),
-            Command::Exit => {
-                self.exit.notify_one();
-                Event::Exited
-            }
         };
         Ok(Some(event))
     }
 }
 ```
 
-The engine stores the game, here in a JSON file, and the worker runs the commands until the player wants to exit:
+The engine stores the game, here in a JSON file, and the worker runs the commands. It ends once `seed` has returned `None` and no commands are left:
 
 ```rust
 #[tokio::main]
-async fn main() -> Result<(), Error<durable_json::Error>> {
+async fn main() {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
     let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
-    engine.send(&game(), Event::Started).await?;
-
-    let exit = Arc::new(Notify::new());
-    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
-    worker.run(exit.notified()).await;
-    Ok(())
+    let worker = Worker::new(engine, GameHandler::new(), OPTIONS);
+    // Ends by itself when the game is over.
+    worker.run(pending()).await;
 }
 ```
 

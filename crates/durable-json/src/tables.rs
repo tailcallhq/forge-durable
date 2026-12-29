@@ -145,6 +145,13 @@ impl Tables {
             .collect()
     }
 
+    pub fn has_tasks(&self, program: &str, instance: Option<&Instance>) -> bool {
+        match instance.map(|instance| Key::new(program, instance)) {
+            Some(key) => self.tasks.iter().any(|task| task.instance == key),
+            None => self.tasks.iter().any(|t| t.instance.program == program),
+        }
+    }
+
     pub fn put_back(&mut self, lease: Lease, delay: Duration, attempt: AttemptUse) -> bool {
         let Some(index) = self.leased(lease) else {
             return false;

@@ -70,6 +70,15 @@ impl Driver for JsonFile {
             .await
     }
 
+    async fn has_tasks<P: Program>(
+        &self,
+        program: &P,
+        instance: Option<&Instance>,
+    ) -> Result<bool, Error> {
+        let tables = file::read(&self.path).await?;
+        Ok(tables.has_tasks(program.name(), instance))
+    }
+
     async fn renew(&self, lease: Lease, duration: Duration) -> Result<bool, Error> {
         self.put_back(lease, duration, AttemptUse::Counts).await
     }

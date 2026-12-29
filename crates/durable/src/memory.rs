@@ -146,6 +146,17 @@ impl Driver for Memory {
         Ok(claimed.collect())
     }
 
+    async fn has_tasks<P: Program>(
+        &self,
+        program: &P,
+        instance: Option<&Instance>,
+    ) -> Result<bool, Infallible> {
+        let has_tasks = self.tables().tasks.values().any(|task| {
+            task.program == program.name() && instance.is_none_or(|i| task.instance == *i)
+        });
+        Ok(has_tasks)
+    }
+
     async fn renew(&self, lease: Lease, duration: Duration) -> Result<bool, Infallible> {
         let mut tables = self.tables();
         let task = tables.leased(lease);

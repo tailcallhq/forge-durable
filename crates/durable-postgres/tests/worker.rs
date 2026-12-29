@@ -2,15 +2,17 @@
 
 use std::convert::Infallible;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use durable::{
-    Cmd, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, Task, UserId,
-    Worker, WorkerOptions,
+    Cmd, Engine, Execution, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, Seed,
+    Task, UserId, Worker, WorkerOptions,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const LIMITS: Limits = Limits {
@@ -80,10 +82,17 @@ impl Program for Squares {
     }
 }
 
-struct Multiply;
+/// Reads the requests that are left, and squares numbers.
+struct Multiply {
+    requests: Mutex<Vec<Seed<Event>>>,
+}
 
 impl Handler<Squares> for Multiply {
     type Error = Infallible;
+
+    async fn seed(&self) -> Result<Option<Seed<Event>>, Infallible> {
+        Ok(self.requests.lock().unwrap().pop())
+    }
 
     async fn handle(&self, task: Task<Square>) -> Result<Option<Event>, Infallible> {
         let Square(n) = task.command;
@@ -105,14 +114,8 @@ async fn engine(name: &str) -> Engine<Squares, Postgres> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn several_workers_apply_every_result_once() {
+async fn several_workers_apply_every_event_once() {
     let name = format!("test-{}", Uuid::new_v4());
-    for _ in 0..3 {
-        let worker = Worker::new(engine(&name).await, Multiply, OPTIONS);
-        tokio::spawn(async move { worker.run(std::future::pending()).await });
-    }
-
-    let engine = engine(&name).await;
     let instance = Instance {
         owner: Owner {
             org_id: OrgId::new("org".into()).unwrap(),
@@ -120,23 +123,22 @@ async fn several_workers_apply_every_result_once() {
         },
         id: InstanceId::new("squares".into()).unwrap(),
     };
-    for _ in 0..2 {
-        let requested = engine.send_once(&instance, Uuid::nil(), Event::Requested(30));
-        requested.await.unwrap();
+    // Every worker reads the same two requests.
+    let requests = [Execution::Parallel, Execution::Sequence].map(|execution| Seed {
+        execution,
+        ..Seed::parallel(instance.clone(), Event::Requested(30))
+    });
+    let mut workers = JoinSet::new();
+    for _ in 0..3 {
+        let requests = Mutex::new(requests.to_vec());
+        let worker = Worker::new(engine(&name).await, Multiply { requests }, OPTIONS);
+        workers.spawn(async move { worker.run(std::future::pending()).await });
     }
-
-    let finished = async {
-        loop {
-            let sum = engine.state(&instance).await.unwrap().unwrap();
-            if sum.pending == 0 {
-                return sum;
-            }
-            tokio::time::sleep(OPTIONS.poll_interval).await;
-        }
-    };
-    let sum = tokio::time::timeout(Duration::from_secs(20), finished)
+    tokio::time::timeout(Duration::from_secs(20), workers.join_all())
         .await
         .expect("the workers did not finish");
-    let total = (1..=30).map(|n| n * n).sum();
-    assert_eq!(sum, Sum { pending: 0, total });
+
+    let total = 2 * (1..=30).map(|n| n * n).sum::<u64>();
+    let sum = engine(&name).await.state(&instance).await.unwrap();
+    assert_eq!(sum, Some(Sum { pending: 0, total }));
 }

@@ -4,11 +4,29 @@ The [README](../README.md) has an example to start from.
 
 ## How it works
 
-1. `Engine` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
-2. A `Worker` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
-3. The event that the handler returns goes through step 1, and the same commit removes the task. So each result is applied exactly once.
+1. `Handler::seed` reads an event from outside, and the worker gives it to the `Engine`. Other processes can also send events with `Engine::send`.
+2. `Engine` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
+3. A `Worker` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
+4. The event that the handler returns goes through step 2, and the same commit removes the task. So each result is applied exactly once.
 
 If a process dies, its leases end and other workers take over. Any number of processes can send events and run workers.
+
+## Start executions
+
+An execution is the update for one event and everything that follows from it. `Handler::seed` returns the next event, and decides when the worker asks for the one after it:
+
+| It returns | The worker asks again |
+| --- | --- |
+| `Seed::parallel(instance, event)` | Once the event is stored, so executions overlap. |
+| `Seed::sequence(instance, event)` | Once the instance has no tasks left, also none that are delayed. |
+| `None` | Never. `Worker::run` returns once the program has no tasks left, also none of other workers or an earlier run. |
+
+- **A service that only gets events through `Engine::send`** must not return `None`, or its worker ends when the queue is empty. Its `seed` is `std::future::pending().await`.
+- **The next call means that the last event is stored.** So a handler that reads from a queue can acknowledge the last event then. After a crash it may read an event again, so derive `Seed::id` from the event: the instance takes each id once.
+- **Parallel events have no limit.** Commands wait in the queue until a worker has room, so slow down in `seed` if the queue must stay short.
+- **Every worker calls `seed` of its own handler.** If several read the same events, `Seed::id` must be the same in all of them.
+- **An error is tried again** with the backoff of `WorkerOptions`, without a limit, both when reading and when storing. Until it works, that worker reads no other events, but goes on with its commands.
+- **A shutdown drops the call of `seed`**, and can also drop an event that was read but not stored yet.
 
 ## What a program can rely on
 
@@ -23,7 +41,7 @@ Every event rewrites the whole state. Keep large data, such as a transcript, els
 
 A new release must be able to read the states and commands that are stored, so give new fields a default. While a deploy runs, the old release leaves commands that it cannot read to the new one.
 
-Nothing removes instances or the event ids of `send_once` yet. A worker reports problems through `tracing`, so its binary has to install a subscriber.
+Nothing removes instances or the event ids of `send_once` and `Seed` yet. A worker reports problems through `tracing`, so its binary has to install a subscriber.
 
 ## Use it with Postgres
 

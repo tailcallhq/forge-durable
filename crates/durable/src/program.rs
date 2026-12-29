@@ -4,10 +4,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use crate::{Cmd, Instance};
+use crate::{Cmd, Instance, Seed};
 
 /// The pure half of a durable program, in the style of Elm. It does no I/O and reads
-/// no clock: a [`Handler`] performs the commands.
+/// no clock: a [`Handler`] reads the first events and performs the commands.
 pub trait Program: Send + Sync + 'static {
     /// The default is the state before the first event. Every event rewrites all of
     /// it, so keep large data elsewhere and only its id in here.
@@ -38,10 +38,15 @@ pub enum Failure {
     Interrupted,
 }
 
-/// The half of a durable program that performs its commands.
+/// The half of a durable program that does the I/O.
 pub trait Handler<P: Program>: Send + Sync + 'static {
     /// Only for failures worth retrying. Report a permanent one as an event.
     type Error: std::error::Error + Send;
+
+    /// Reads the next event from outside; the one before it is stored by now. `None` is
+    /// the last call: the worker ends once no tasks are left. To only serve events that
+    /// others send, never return. A shutdown drops the future.
+    fn seed(&self) -> impl Future<Output = Result<Option<Seed<P::Event>>, Self::Error>> + Send;
 
     /// May run again for the same task unless it is limited to one attempt, so its
     /// side effects should be idempotent by [`Task::id`]. `None` reports nothing.

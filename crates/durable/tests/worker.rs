@@ -1,6 +1,7 @@
 //! Runs a program on [`Memory`] with paused time, which jumps to the next timer as
 //! soon as everything waits. So the times in these tests are exact.
 
+use std::collections::VecDeque;
 use std::future::pending;
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -10,7 +11,8 @@ use std::time::Duration;
 
 use durable::{
     AttemptUse, ClaimedTask, Cmd, Commit, Driver, Engine, Failure, Handler, Instance, InstanceId,
-    Lease, Memory, OrgId, Outcome, Owner, Program, Snapshot, Task, UserId, Worker, WorkerOptions,
+    Lease, Memory, OrgId, Outcome, Owner, Program, Seed, Snapshot, Task, UserId, Worker,
+    WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
@@ -68,14 +70,25 @@ impl Program for Recorder {
     }
 }
 
+type Seeds = VecDeque<io::Result<Seed<Event>>>;
+
 /// Does what the name of a command says, and notes when each attempt starts.
 struct Actor {
     start: Instant,
     attempts: Arc<Mutex<Vec<String>>>,
+    /// Without any, it only serves events that others send.
+    seeds: Option<Mutex<Seeds>>,
 }
 
 impl Handler<Recorder> for Actor {
     type Error = io::Error;
+
+    async fn seed(&self) -> io::Result<Option<Seed<Event>>> {
+        match &self.seeds {
+            Some(seeds) => seeds.lock().unwrap().pop_front().transpose(),
+            None => pending().await,
+        }
+    }
 
     async fn handle(&self, task: Task<String>) -> Result<Option<Event>, io::Error> {
         let (command, seconds) = (task.command, self.start.elapsed().as_secs());
@@ -138,6 +151,14 @@ impl Driver for Unreliable {
         Ok(self.up()?.claim(program, limit, lease).await.unwrap())
     }
 
+    async fn has_tasks<P: Program>(
+        &self,
+        program: &P,
+        instance: Option<&Instance>,
+    ) -> io::Result<bool> {
+        Ok(self.up()?.has_tasks(program, instance).await.unwrap())
+    }
+
     async fn renew(&self, lease: Lease, duration: Duration) -> io::Result<bool> {
         Ok(self.up()?.renew(lease, duration).await.unwrap())
     }
@@ -173,9 +194,23 @@ impl Setup {
 
     /// A worker that runs until the shutdown completes.
     fn worker(&self, shutdown: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        self.spawn(None, shutdown)
+    }
+
+    /// A worker that reads these events, and runs until nothing is left to do.
+    fn seeded<const N: usize>(&self, seeds: [io::Result<Seed<Event>>; N]) -> JoinHandle<()> {
+        self.spawn(Some(Mutex::new(seeds.into())), pending())
+    }
+
+    fn spawn(
+        &self,
+        seeds: Option<Mutex<Seeds>>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> JoinHandle<()> {
         let actor = Actor {
             start: self.start,
             attempts: self.attempts.clone(),
+            seeds,
         };
         let worker = Worker::new(self.engine.clone(), actor, OPTIONS);
         tokio::spawn(async move { worker.run(shutdown).await })
@@ -208,12 +243,16 @@ impl Setup {
 }
 
 fn instance() -> Instance {
+    instance_named("1")
+}
+
+fn instance_named(id: &str) -> Instance {
     Instance {
         owner: Owner {
             org_id: OrgId::new("org".into()).unwrap(),
             user_id: UserId::new("user".into()).unwrap(),
         },
-        id: InstanceId::new("1".into()).unwrap(),
+        id: InstanceId::new(id.into()).unwrap(),
     }
 }
 
@@ -394,6 +433,106 @@ async fn stops_a_command_when_its_lease_may_be_lost() {
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["slow at 0s", "slow at 60s"]);
     setup.assert_state(&["slow done"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_executions_overlap() {
+    let setup = Setup::new();
+    let seeds = ["1", "2"].map(|id| {
+        let event = Event::Start(run("slow"));
+        Ok(Seed::parallel(instance_named(id), event))
+    });
+
+    setup.seeded(seeds).await.unwrap();
+    assert_eq!(setup.start.elapsed().as_secs(), 100);
+    setup.assert_attempts(&["slow at 0s", "slow at 0s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_execution_in_sequence_ends_before_the_next_starts() {
+    let setup = Setup::new();
+    let later = run("a>b").after(Duration::from_secs(50));
+    let seeds = [("1", later), ("2", run("slow")), ("3", run("c"))].map(|(id, cmd)| {
+        let event = Event::Start(cmd);
+        Ok(Seed::sequence(instance_named(id), event))
+    });
+
+    setup.seeded(seeds).await.unwrap();
+    setup.assert_attempts(&["a>b at 50s", "b at 50s", "slow at 50s", "c at 150s"]);
+    assert_eq!(setup.start.elapsed().as_secs(), 150);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sequence_does_not_wait_for_other_instances() {
+    let setup = Setup::new();
+    let slow = Seed::parallel(instance_named("1"), Event::Start(run("slow")));
+    let seeds = ["a", "b"].map(|command| {
+        let event = Event::Start(run(command));
+        Ok(Seed::sequence(instance_named("2"), event))
+    });
+    let [a, b] = seeds;
+
+    setup.seeded([Ok(slow), a, b]).await.unwrap();
+    setup.assert_attempts(&["slow at 0s", "a at 0s", "b at 0s"]);
+    assert_eq!(setup.start.elapsed().as_secs(), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_more_events_it_ends_once_no_tasks_are_left() {
+    let setup = Setup::new();
+    setup
+        .start(run("a>slow").after(Duration::from_secs(50)))
+        .await;
+
+    setup.seeded([]).await.unwrap();
+    assert_eq!(setup.start.elapsed().as_secs(), 150);
+    setup.assert_state(&["a>slow done", "slow done"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_event_that_is_read_again_applies_once() {
+    let setup = Setup::new();
+    let seed = Seed::sequence(instance(), Event::Start(run("slow")));
+    let crashed = setup.seeded([Ok(seed.clone())]);
+    seconds(5).await;
+    crashed.abort();
+
+    // The next one still waits for the execution of the first.
+    let next = Seed::parallel(instance(), Event::Start(run("a")));
+    setup.seeded([Ok(seed), Ok(next)]).await.unwrap();
+    setup.assert_attempts(&["slow at 0s", "slow at 30s", "a at 130s"]);
+    setup.assert_state(&["slow done", "a done"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn tries_again_to_read_and_to_store_an_event() {
+    let setup = Setup::new();
+    let seed = Seed::parallel(instance(), Event::Start(run("a")));
+    let worker = setup.seeded([Err(io::Error::other("unreadable")), Ok(seed)]);
+
+    // The second read is at 10 s, and the second store at 20 s.
+    seconds(5).await;
+    setup.set_down(true);
+    seconds(10).await;
+    setup.set_down(false);
+
+    worker.await.unwrap();
+    setup.assert_attempts(&["a at 20s"]);
+    setup.assert_state(&["a done"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutting_down_reads_no_more_events() {
+    let setup = Setup::new();
+    let seeds = ["slow", "a"].map(|command| {
+        let event = Event::Start(run(command));
+        Ok(Seed::sequence(instance(), event))
+    });
+    let worker = setup.spawn(Some(Mutex::new(seeds.into())), seconds(5));
+
+    worker.await.unwrap();
+    assert_eq!(setup.start.elapsed().as_secs(), 100);
+    setup.assert_attempts(&["slow at 0s"]);
 }
 
 /// The same program in a newer release, whose commands are no longer strings.
