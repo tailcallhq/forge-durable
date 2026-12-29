@@ -389,6 +389,24 @@ async fn a_takeover_does_not_wait_for_the_next_poll() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_longest_interval_stops_only_further_takeovers() {
+    let setup = Setup::new();
+    crash_with_four_tasks(&setup).await;
+    let options = WorkerOptions {
+        takeover_interval: Duration::MAX,
+        takeover_jitter: Duration::from_secs(1),
+        ..PACED
+    };
+    let worker = setup.worker_with(options, pending());
+
+    seconds(995).await;
+    setup.start(run("a")).await;
+    seconds(1).await;
+    assert!(!worker.is_finished());
+    setup.assert_attempts(&["slow at 30s", "a at 1000s"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn takes_over_all_at_once_without_an_interval() {
     let setup = Setup::new();
     crash_with_four_tasks(&setup).await;

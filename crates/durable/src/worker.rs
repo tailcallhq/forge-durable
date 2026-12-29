@@ -86,19 +86,19 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = pin!(shutdown);
         let mut running = JoinSet::new();
-        // Until then, it takes over no leftover task. `None` allows one now.
-        let mut takeover_at = None;
+        // Since when and how long it takes over no leftover task. `None` allows one now.
+        let mut takeover_wait: Option<(Instant, Duration)> = None;
         loop {
             // Created before the claim, so that it also sees a task queued during it.
             let queued = self.engine.queued().notified();
             let free = self.options.concurrency.get() - running.len();
             if free > 0 {
-                self.start(free, &mut takeover_at, &mut running).await;
+                self.start(free, &mut takeover_wait, &mut running).await;
             }
             let has_room = running.len() < self.options.concurrency.get();
-            let next_look = takeover_at.map_or(self.options.poll_interval, |at| {
-                let wait = at.saturating_duration_since(Instant::now());
-                wait.min(self.options.poll_interval)
+            let next_look = takeover_wait.map_or(self.options.poll_interval, |(since, wait)| {
+                let left = wait.saturating_sub(since.elapsed());
+                left.min(self.options.poll_interval)
             });
             tokio::select! {
                 biased;
@@ -116,12 +116,12 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     async fn start(
         &self,
         limit: usize,
-        takeover_at: &mut Option<Instant>,
+        takeover_wait: &mut Option<(Instant, Duration)>,
         running: &mut JoinSet<()>,
     ) {
-        takeover_at.take_if(|at| *at <= Instant::now());
+        takeover_wait.take_if(|(since, wait)| since.elapsed() >= *wait);
         let is_paced = !self.options.takeover_interval.is_zero();
-        let max_leftovers = match takeover_at {
+        let max_leftovers = match takeover_wait {
             Some(_) => 0,
             None if is_paced => 1,
             None => limit,
@@ -133,7 +133,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         match claim.await {
             Ok(tasks) => {
                 if is_paced && tasks.iter().any(|task| task.leftover) {
-                    *takeover_at = Some(Instant::now() + self.takeover_wait());
+                    *takeover_wait = Some((Instant::now(), self.takeover_wait()));
                 }
                 for task in tasks {
                     let worker = self.clone();
