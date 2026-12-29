@@ -12,14 +12,6 @@ use crate::error::{Error, InvalidDatabaseUrl};
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
-/// The key of the lock is arbitrary; it makes a second migration run wait for the
-/// first. The search path puts Diesel's list of migrations into the schema as well,
-/// so that it cannot mix them up with the migrations of the application.
-const PREPARE_MIGRATIONS: &str = "
-    SELECT pg_advisory_lock(4097115283);
-    CREATE SCHEMA IF NOT EXISTS durable;
-    SET search_path TO durable;";
-
 /// Of the connections of a [`crate::Postgres`].
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -63,7 +55,7 @@ impl Database {
         // releases the lock and forgets the search path.
         let mut connection = Object::take(connection);
         connection
-            .batch_execute(PREPARE_MIGRATIONS)
+            .batch_execute(include_str!("../sql/prepare_migrations.sql"))
             .await
             .map_err(Error::Query)?;
 

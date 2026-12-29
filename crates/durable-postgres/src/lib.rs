@@ -4,7 +4,6 @@
 mod database;
 mod error;
 mod postgres;
-mod schema;
 
 pub use database::Limits;
 pub use error::*;

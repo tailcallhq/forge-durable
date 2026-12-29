@@ -66,4 +66,6 @@ ast-grep test
 
 `crates/ci/tests/ci.rs` generates `.github/workflows/ci.yml`. Edit the Rust file and run `cargo test -p ci`.
 
-To change the tables, add a directory with an `up.sql` and a `down.sql` to `crates/durable-postgres/migrations`, use names with the schema such as `durable.tasks`, and update `schema.rs` by hand. The previous release must still work with the new tables, because it keeps running during a deploy.
+To change the tables, add a directory with an `up.sql` and a `down.sql` to `crates/durable-postgres/migrations`, use names with the schema such as `durable.tasks`, and update the queries and row types by hand. The previous release must still work with the new tables, because it keeps running during a deploy.
+
+Every other statement is a file in `crates/durable-postgres/sql`, so you can read exactly what Postgres runs. Its first lines name the parameters. The compiler checks neither the SQL nor the types of the parameters and columns, so every file needs a test that runs it. Diesel prepares these statements again for each call, which costs one more round trip.
