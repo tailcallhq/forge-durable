@@ -27,6 +27,8 @@ A new release must be able to read the states and commands that are stored, so g
 
 Nothing removes instances or the event ids of `send_once` yet. A worker reports problems through `tracing`, so its binary has to install a subscriber.
 
+`WorkerOptions` has every setting of a worker, and none has a default, so read them from the config of your binary. The settings of a store, such as the timeouts of Postgres, are arguments of that store.
+
 ## Use it with Postgres
 
 `Postgres` has a connection pool of its own, with the limits that you pass, so a busy worker cannot use up the connections of the rest of your application. The tests run on the latest Postgres. There is no TLS to Postgres: a URL with `sslmode=require` fails to connect.
@@ -37,7 +39,7 @@ Everything it stores is in the Postgres schema `durable`: the tables `instances`
 
 ## Use it with a JSON file
 
-`JsonFile::new("store.json")` needs no setup. It creates the file with the first change, and two files beside it that end in `.lock` and `.new`. States and commands are in it as plain JSON, so you can read them.
+`JsonFile::new("store.json", lock_retry)` needs no setup. `lock_retry` is the wait before it tries again to lock a file that another process or task is changing. It creates the file with the first change, and two files beside it that end in `.lock` and `.new`. States and commands are in it as plain JSON, so you can read them.
 
 A change survives a crash: it writes a new file and then swaps the two. Several processes can share the file, because each change takes a lock. That lock may not work on a network drive, so keep the file on a local disk.
 

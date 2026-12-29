@@ -21,12 +21,18 @@ use uuid::Uuid;
 const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(2).unwrap(),
     lease: Duration::from_secs(30),
+    lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_secs(1),
     takeover_interval: Duration::ZERO,
     takeover_jitter: Duration::ZERO,
     max_attempts: NonZeroU32::new(4).unwrap(),
     min_backoff: Duration::from_secs(10),
+    backoff_factor: NonZeroU32::new(2).unwrap(),
     max_backoff: Duration::from_secs(25),
+    unreadable_delay: Duration::from_secs(40),
+    max_event_batch: NonZeroUsize::new(100).unwrap(),
+    store_timeout: Duration::from_secs(30),
+    store_retry_interval: Duration::from_secs(1),
 };
 
 const ONCE: NonZeroU32 = NonZeroU32::new(1).unwrap();
@@ -105,6 +111,12 @@ impl Handler<Recorder> for Actor {
                 sleep(Duration::from_secs(50)).await;
                 ctx.dispatch(Event::Done("middle".into()));
                 sleep(Duration::from_secs(50)).await;
+            }
+            "burst" => {
+                for event in ["x", "y", "z"] {
+                    ctx.dispatch(Event::Done(event.into()));
+                }
+                sleep(Duration::from_secs(1)).await;
             }
             "slow" => sleep(Duration::from_secs(100)).await,
             _ => {}
@@ -611,6 +623,83 @@ async fn stops_a_command_when_its_lease_may_be_lost() {
     setup.assert_state(&["slow done"]).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_backoff_grows_by_the_configured_factor() {
+    let setup = Setup::new();
+    setup.start(run("fail")).await;
+    let options = WorkerOptions {
+        backoff_factor: NonZeroU32::new(3).unwrap(),
+        max_backoff: Duration::from_secs(1_000),
+        ..OPTIONS
+    };
+    setup.worker_with(options, pending());
+
+    // Waits 10 s, then 30 s, then 90 s.
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["fail at 0s", "fail at 10s", "fail at 40s", "fail at 130s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn more_renewals_survive_a_longer_outage() {
+    // During the outage the lease of the start ends, but not that of a renewal at 8 s.
+    for (renewals, attempts) in [
+        (1, &["slow at 0s", "slow at 37s"][..]),
+        (29, &["slow at 0s"][..]),
+    ] {
+        let setup = Setup::new();
+        setup.start(run("slow")).await;
+        let options = WorkerOptions {
+            lease_renewals: NonZeroU32::new(renewals).unwrap(),
+            ..OPTIONS
+        };
+        setup.worker_with(options, pending());
+        sleep(Duration::from_millis(8_500)).await;
+        setup.set_down(true);
+        seconds(28).await;
+        setup.set_down(false);
+
+        setup.assert_no_tasks_left().await;
+        setup.assert_attempts(attempts);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn applies_no_more_events_in_one_commit_than_allowed() {
+    for (max, commits) in [(1, 5), (2, 4), (3, 3)] {
+        let setup = Setup::new();
+        setup.start(run("burst")).await;
+        let options = WorkerOptions {
+            max_event_batch: NonZeroUsize::new(max).unwrap(),
+            ..OPTIONS
+        };
+        setup.worker_with(options, pending());
+
+        // One commit each for the start and the end, and the rest for the burst.
+        setup.assert_no_tasks_left().await;
+        let driver = setup.engine.driver();
+        let snapshot = driver.load(&Recorder.id(), &instance()).await.unwrap();
+        assert_eq!(snapshot.unwrap().version, commits);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_on_a_result_after_the_store_timeout() {
+    let setup = Setup::new();
+    setup.start(run("slow")).await;
+    let options = WorkerOptions {
+        store_timeout: Duration::from_secs(5),
+        store_retry_interval: Duration::from_secs(2),
+        ..OPTIONS
+    };
+    let worker = setup.worker_with(options, seconds(5));
+    seconds(95).await;
+    setup.set_down(true);
+
+    // It tries at 100 s, 102 s, 104 s, and for the last time after the timeout.
+    worker.await.unwrap();
+    assert_eq!(setup.start.elapsed().as_secs(), 106);
+}
+
 /// The same program in a newer release, whose commands are no longer strings.
 struct NewerRecorder;
 
@@ -640,7 +729,7 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     older.abort();
     setup.assert_attempts(&[]);
 
-    seconds(OPTIONS.max_backoff.as_secs()).await;
+    seconds(OPTIONS.unreadable_delay.as_secs()).await;
     let id = newer.program().id();
     let claimed = newer.driver().claim(&id, 1, 1, OPTIONS.lease);
     let claimed = claimed.await.unwrap();

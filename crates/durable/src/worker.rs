@@ -13,10 +13,8 @@ use crate::{
     Program, Task,
 };
 
-/// Of events that are applied in one commit while their handler still runs.
-const MAX_BATCH: usize = 100;
-
-/// The binary fills these in from its config.
+/// Every setting of a [`Worker`], without defaults: the binary fills them in from its
+/// config.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerOptions {
     /// How many commands this worker runs at once.
@@ -24,6 +22,9 @@ pub struct WorkerOptions {
     /// How long after a crash another worker takes over. A running command keeps
     /// renewing its lease, so it can take longer than this.
     pub lease: Duration,
+    /// How many times it renews a lease in the time that the lease lasts. With more, it
+    /// keeps its tasks through more failed renewals.
+    pub lease_renewals: NonZeroU32,
     /// The longest wait before it notices a task that was queued by another process,
     /// or whose delay is over.
     pub poll_interval: Duration,
@@ -35,9 +36,21 @@ pub struct WorkerOptions {
     pub takeover_jitter: Duration,
     /// Of a command that sets no maximum of its own.
     pub max_attempts: NonZeroU32,
-    /// The wait after the first failed attempt. It doubles with each further one.
+    /// The wait after the first failed attempt.
     pub min_backoff: Duration,
+    /// Multiplies the wait after each further failed attempt. With 1, it stays the same.
+    pub backoff_factor: NonZeroU32,
     pub max_backoff: Duration,
+    /// The wait before it looks again at a command that it cannot read, probably of a
+    /// newer release.
+    pub unreadable_delay: Duration,
+    /// How many events it applies in one commit while their handler still runs.
+    pub max_event_batch: NonZeroUsize,
+    /// How long it tries to store the result of a task. Once the lease has ended,
+    /// another worker may repeat the task anyway.
+    pub store_timeout: Duration,
+    /// The wait before it tries again to store a result.
+    pub store_retry_interval: Duration,
 }
 
 /// Runs the queued commands of a program and applies the events that come out. Run as
@@ -144,7 +157,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             // it, but one of that release can.
             Err(error) => {
                 log_error(task, &error, "left a task for another release");
-                let delay = self.options.max_backoff;
+                let delay = self.options.unreadable_delay;
                 return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
@@ -195,6 +208,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         handled: impl Future<Output = Result<(), H::Error>>,
         mut events: UnboundedReceiver<P::Event>,
     ) -> Result<(Result<(), H::Error>, Vec<P::Event>), Error<D::Error>> {
+        let max_batch = self.options.max_event_batch.get();
         let mut handled = pin!(handled);
         let result = loop {
             let mut batch = Vec::new();
@@ -202,7 +216,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             tokio::select! {
                 biased;
                 result = &mut handled => break result,
-                _ = events.recv_many(&mut batch, MAX_BATCH) => {}
+                _ = events.recv_many(&mut batch, max_batch) => {}
             }
             let mut stored = pin!(self.store(task, &batch, Cause::Unnamed));
             tokio::select! {
@@ -229,8 +243,10 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
     /// it may be, because the driver has not answered for too long.
     async fn hold(&self, lease: Lease, mut lease_end: Instant) {
+        // One more, so that the last renewal comes before the end of the lease.
+        let parts = self.options.lease_renewals.saturating_add(1);
         loop {
-            sleep(self.options.lease / 3).await;
+            sleep(self.options.lease / parts.get()).await;
             let renewed_at = Instant::now();
             let driver = self.engine.driver();
             let renewal = driver.reschedule(lease, self.options.lease, AttemptUse::Continues);
@@ -251,15 +267,15 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         self.store(task, events, Cause::Task(task.lease())).await
     }
 
-    /// Tries for the length of a lease, so that a short outage does not throw away
-    /// work that is done. Without events, it only removes the task.
+    /// Tries for a while, so that a short outage does not throw away work that is done.
+    /// Without events, it only removes the task.
     async fn store(
         &self,
         task: &ClaimedTask,
         events: &[P::Event],
         cause: Cause,
     ) -> Result<(), Error<D::Error>> {
-        let deadline = Instant::now() + self.options.lease;
+        let deadline = Instant::now() + self.options.store_timeout;
         loop {
             let result = if events.is_empty() {
                 let finished = self.engine.driver().finish(task.lease());
@@ -271,7 +287,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
             match result {
                 Err(error) if Instant::now() < deadline => {
                     log_error(task, &error, "will try again to store the result of a task");
-                    sleep(self.options.poll_interval).await;
+                    sleep(self.options.store_retry_interval).await;
                 }
                 result => return result,
             }
@@ -296,8 +312,8 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     }
 
     fn backoff(&self, attempt: u32) -> Duration {
-        let factor = 2u32.saturating_pow(attempt - 1);
-        let backoff = self.options.min_backoff.saturating_mul(factor);
+        let factor = self.options.backoff_factor.saturating_pow(attempt - 1);
+        let backoff = self.options.min_backoff.saturating_mul(factor.get());
         backoff.min(self.options.max_backoff)
     }
 }

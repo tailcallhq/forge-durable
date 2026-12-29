@@ -18,6 +18,7 @@ const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::MIN,
     // How long it takes to go on after a crash.
     lease: Duration::from_secs(1),
+    lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_millis(100),
     // Only one command runs at once, so there is nothing to spread out.
     takeover_interval: Duration::ZERO,
@@ -25,15 +26,22 @@ const OPTIONS: WorkerOptions = WorkerOptions {
     // You can leave the game and come back as often as you like.
     max_attempts: NonZeroU32::MAX,
     min_backoff: Duration::from_secs(1),
+    backoff_factor: NonZeroU32::new(2).unwrap(),
     max_backoff: Duration::from_secs(10),
+    unreadable_delay: Duration::from_secs(10),
+    max_event_batch: NonZeroUsize::new(100).unwrap(),
+    store_timeout: Duration::from_secs(1),
+    store_retry_interval: Duration::from_millis(100),
 };
+
+const LOCK_RETRY: Duration = Duration::from_millis(2);
 
 #[tokio::main]
 async fn main() -> Result<(), Error<durable_json::Error>> {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
+    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json", LOCK_RETRY));
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
