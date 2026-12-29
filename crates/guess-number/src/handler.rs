@@ -1,22 +1,19 @@
 use std::io;
-use std::sync::Arc;
 
 use durable::{Handler, Task};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin, stdin};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 
 use crate::program::{Command, Event, GuessNumber};
 
 pub struct GameHandler {
     input: Mutex<Lines<BufReader<Stdin>>>,
-    exit: Arc<Notify>,
 }
 
 impl GameHandler {
-    /// Notifies `exit` when the player wants to leave.
-    pub fn new(exit: Arc<Notify>) -> Self {
+    pub fn new() -> Self {
         let input = Mutex::new(BufReader::new(stdin()).lines());
-        Self { input, exit }
+        Self { input }
     }
 }
 
@@ -37,10 +34,7 @@ impl Handler<GuessNumber> for GameHandler {
                 }
             }
             Command::PickNumber => Event::Picked(rand::random_range(1..=5)),
-            Command::Exit => {
-                self.exit.notify_one();
-                Event::Exited
-            }
+            Command::Exit => std::process::exit(0),
         };
         Ok(Some(event))
     }

@@ -1,10 +1,10 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
-/// For [`crate::Engine::run`]. The binary fills these in from its config.
+/// The binary fills these in from its config.
 #[derive(Debug, Clone, Copy)]
-pub struct RunOptions {
-    /// How many commands run at once.
+pub struct EngineOptions {
+    /// How many commands one [`crate::Engine::run`] performs at once.
     pub concurrency: NonZeroUsize,
     /// How long after a crash another process takes over. A running command keeps
     /// renewing its lease, so it can take longer than this.

@@ -3,18 +3,17 @@
 mod handler;
 mod program;
 
+use std::convert::Infallible;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
 use std::time::Duration;
 
-use durable::{Engine, Error, Instance, InstanceId, OrgId, Owner, RunOptions, UserId};
+use durable::{Engine, EngineOptions, Error, Instance, InstanceId, OrgId, Owner, UserId};
 use durable_json::JsonFile;
-use tokio::sync::Notify;
 
 use crate::handler::GameHandler;
 use crate::program::{Event, GuessNumber};
 
-const OPTIONS: RunOptions = RunOptions {
+const OPTIONS: EngineOptions = EngineOptions {
     concurrency: NonZeroUsize::MIN,
     // How long it takes to go on after a crash.
     lease: Duration::from_secs(1),
@@ -26,17 +25,13 @@ const OPTIONS: RunOptions = RunOptions {
 };
 
 #[tokio::main]
-async fn main() -> Result<(), Error<durable_json::Error>> {
+async fn main() -> Result<Infallible, Error<durable_json::Error>> {
     // The engine reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
-    engine.send(&game(), Event::Started).await?;
-
-    let exit = Arc::new(Notify::new());
-    let handler = GameHandler::new(exit.clone());
-    engine.run(handler, OPTIONS, exit.notified()).await;
-    Ok(())
+    let driver = JsonFile::new("guess-number.json");
+    let engine = Engine::new(GuessNumber, GameHandler::new(), driver, OPTIONS);
+    engine.run(&game(), Event::Started).await
 }
 
 /// There is only one game. A service would have one for each player.

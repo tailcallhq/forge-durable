@@ -1,7 +1,6 @@
 //! Runs a program on [`Memory`] with paused time, which jumps to the next timer as
 //! soon as everything waits. So the times in these tests are exact.
 
-use std::future::pending;
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,15 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, ClaimedTask, Cmd, Commit, Driver, Engine, Failure, Handler, Instance, InstanceId,
-    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, RunOptions, Snapshot, Task, UserId,
+    AttemptUse, ClaimedTask, Cmd, Commit, Driver, Engine, EngineOptions, Error, Failure, Handler,
+    Instance, InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Snapshot, Task,
+    UserId,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
-const OPTIONS: RunOptions = RunOptions {
+const OPTIONS: EngineOptions = EngineOptions {
     concurrency: NonZeroUsize::new(2).unwrap(),
     lease: Duration::from_secs(30),
     poll_interval: Duration::from_secs(1),
@@ -145,31 +145,33 @@ impl Driver for Unreliable {
 }
 
 struct Setup {
-    engine: Engine<Recorder, Unreliable>,
+    engine: Engine<Recorder, Actor, Unreliable>,
     driver: Unreliable,
-    start: Instant,
     attempts: Arc<Mutex<Vec<String>>>,
 }
 
 impl Setup {
     fn new() -> Self {
-        let driver = Unreliable::default();
+        let (driver, start) = (Unreliable::default(), Instant::now());
+        let attempts = Arc::default();
+        let actor = Actor {
+            start,
+            attempts: Arc::clone(&attempts),
+        };
         Self {
-            engine: Engine::new(Recorder, driver.clone()),
+            engine: Engine::new(Recorder, actor, driver.clone(), OPTIONS),
             driver,
-            start: Instant::now(),
-            attempts: Arc::default(),
+            attempts,
         }
     }
 
-    /// A worker that runs until the shutdown completes.
-    fn worker(&self, shutdown: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
-        let actor = Actor {
-            start: self.start,
-            attempts: self.attempts.clone(),
-        };
+    /// Runs the engine with an event that changes nothing, until it is aborted.
+    fn worker(&self) -> JoinHandle<()> {
         let engine = self.engine.clone();
-        tokio::spawn(async move { engine.run(actor, OPTIONS, shutdown).await })
+        tokio::spawn(async move {
+            let Err(error) = engine.run(&instance(), Event::Start(Cmd::none())).await;
+            panic!("{error}");
+        })
     }
 
     async fn start(&self, cmd: Cmd<String>) {
@@ -240,7 +242,7 @@ async fn applies_an_event_with_the_same_id_once() {
 #[tokio::test(start_paused = true)]
 async fn a_result_can_start_the_next_command() {
     let setup = Setup::new();
-    setup.worker(pending());
+    setup.worker();
     seconds(5).await;
     setup.start(run("a>b")).await;
 
@@ -254,13 +256,13 @@ async fn a_result_can_start_the_next_command() {
 #[tokio::test(start_paused = true)]
 async fn a_delay_outlives_the_worker() {
     let setup = Setup::new();
-    let worker = setup.worker(pending());
+    let worker = setup.worker();
     setup
         .start(run("later").after(Duration::from_secs(3600)))
         .await;
     seconds(1800).await;
     worker.abort();
-    setup.worker(pending());
+    setup.worker();
 
     seconds(1790).await;
     setup.assert_attempts(&[]);
@@ -272,7 +274,7 @@ async fn a_delay_outlives_the_worker() {
 async fn tells_the_program_after_the_last_failed_attempt() {
     let setup = Setup::new();
     setup.start(run("fail")).await;
-    setup.worker(pending());
+    setup.worker();
 
     setup.assert_no_tasks_left().await;
     // Waits 10 s, then 20 s, then the maximum of 25 s instead of 40 s.
@@ -285,7 +287,7 @@ async fn a_command_with_one_attempt_never_starts_twice() {
     let setup = Setup::new();
     let cmds = [run("fail"), run("panic")];
     setup.start(Cmd::batch(cmds).max_attempts(ONCE)).await;
-    setup.worker(pending());
+    setup.worker();
 
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["fail at 0s", "panic at 0s"]);
@@ -297,10 +299,10 @@ async fn a_command_with_one_attempt_never_starts_twice() {
 async fn another_worker_takes_over_after_a_crash() {
     let setup = Setup::new();
     setup.start(run("slow")).await;
-    let crashed = setup.worker(pending());
+    let crashed = setup.worker();
     seconds(5).await;
     crashed.abort();
-    setup.worker(pending());
+    setup.worker();
 
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["slow at 0s", "slow at 30s"]);
@@ -311,8 +313,8 @@ async fn another_worker_takes_over_after_a_crash() {
 async fn a_command_can_take_longer_than_a_lease() {
     let setup = Setup::new();
     setup.start(run("slow")).await;
-    setup.worker(pending());
-    setup.worker(pending());
+    setup.worker();
+    setup.worker();
 
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["slow at 0s"]);
@@ -323,7 +325,7 @@ async fn a_command_can_take_longer_than_a_lease() {
 async fn a_command_without_an_event_is_done_too() {
     let setup = Setup::new();
     setup.start(run("silent")).await;
-    setup.worker(pending());
+    setup.worker();
 
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["silent at 0s"]);
@@ -334,31 +336,39 @@ async fn a_command_without_an_event_is_done_too() {
 async fn runs_no_more_commands_at_once_than_allowed() {
     let setup = Setup::new();
     setup.start(Cmd::batch(["slow"; 3].map(run))).await;
-    setup.worker(pending());
+    setup.worker();
 
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["slow at 0s", "slow at 0s", "slow at 100s"]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutting_down_finishes_what_has_started() {
+async fn runs_what_its_event_and_others_have_queued() {
     let setup = Setup::new();
-    setup.start(run("slow")).await;
-    let worker = setup.worker(seconds(5));
-    seconds(10).await;
-    setup.start(run("late")).await;
+    setup.start(run("earlier")).await;
+    let instance = instance();
+    let running = setup.engine.run(&instance, Event::Start(run("own")));
+    timeout(Duration::from_secs(5), running).await.unwrap_err();
 
-    worker.await.unwrap();
-    assert_eq!(setup.start.elapsed().as_secs(), 100);
-    setup.assert_state(&["slow done"]).await;
-    setup.assert_attempts(&["slow at 0s"]);
+    setup.assert_attempts(&["earlier at 0s", "own at 0s"]);
+    setup.assert_state(&["earlier done", "own done"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn does_not_run_when_its_event_cannot_be_sent() {
+    let setup = Setup::new();
+    setup.set_down(true);
+    let instance = instance();
+    let running = setup.engine.run(&instance, Event::Start(run("own")));
+    let Err(error) = running.await;
+    assert!(matches!(error, Error::Driver(_)), "{error:?}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_short_outage_does_not_repeat_work() {
     let setup = Setup::new();
     setup.start(run("slow")).await;
-    setup.worker(pending());
+    setup.worker();
 
     // From before the result until after it, but shorter than a lease.
     seconds(95).await;
@@ -375,7 +385,7 @@ async fn a_short_outage_does_not_repeat_work() {
 async fn stops_a_command_when_its_lease_may_be_lost() {
     let setup = Setup::new();
     setup.start(run("slow")).await;
-    setup.worker(pending());
+    setup.worker();
 
     // The last renewal is at 10 s, so by 40 s another worker may have the task.
     seconds(15).await;
@@ -407,12 +417,22 @@ impl Program for NewerRecorder {
     fn failed(&self, _: u32, _: Failure) {}
 }
 
+struct NewerActor;
+
+impl Handler<NewerRecorder> for NewerActor {
+    type Error = io::Error;
+
+    async fn handle(&self, _: Task<u32>) -> Result<Option<()>, io::Error> {
+        Ok(None)
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     let setup = Setup::new();
-    let newer = Engine::new(NewerRecorder, setup.driver.clone());
+    let newer = Engine::new(NewerRecorder, NewerActor, setup.driver.clone(), OPTIONS);
     newer.send(&instance(), ()).await.unwrap();
-    let older = setup.worker(pending());
+    let older = setup.worker();
     seconds(200).await;
     older.abort();
     setup.assert_attempts(&[]);

@@ -4,17 +4,17 @@
 mod cmd;
 mod driver;
 mod engine;
+mod engine_options;
 mod error;
 mod instance;
 mod memory;
 mod program;
-mod run_options;
 
 pub use cmd::*;
 pub use driver::*;
 pub use engine::*;
+pub use engine_options::*;
 pub use error::*;
 pub use instance::*;
 pub use memory::*;
 pub use program::*;
-pub use run_options::*;

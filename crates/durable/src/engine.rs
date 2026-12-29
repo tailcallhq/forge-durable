@@ -1,5 +1,4 @@
-use std::future::Future;
-use std::pin::pin;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,34 +8,40 @@ use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Error, Failure, Handler, Instance, Lease,
-    NewTask, Outcome, Program, RunOptions, Snapshot, Task,
+    AttemptUse, Cause, ClaimedTask, Commit, Driver, EngineOptions, Error, Failure, Handler,
+    Instance, Lease, NewTask, Outcome, Program, Snapshot, Task,
 };
 
-/// Runs a program: [`Self::send`] applies an event to an instance, and [`Self::run`]
-/// performs the commands that come out. Any number of processes can do either.
-pub struct Engine<P, D> {
+/// Runs a program: its state is in the driver, and the handler performs its commands.
+/// Any number of processes can do so at once. Clones share everything.
+pub struct Engine<P, H, D> {
     program: Arc<P>,
+    handler: Arc<H>,
     driver: D,
+    options: EngineOptions,
     /// Wakes [`Self::run`] on the clones of this engine, ahead of the next poll.
     queued: Arc<Notify>,
 }
 
-impl<P, D: Clone> Clone for Engine<P, D> {
+impl<P, H, D: Clone> Clone for Engine<P, H, D> {
     fn clone(&self) -> Self {
         Self {
             program: self.program.clone(),
+            handler: self.handler.clone(),
             driver: self.driver.clone(),
+            options: self.options,
             queued: self.queued.clone(),
         }
     }
 }
 
-impl<P: Program, D: Driver> Engine<P, D> {
-    pub fn new(program: P, driver: D) -> Self {
+impl<P: Program, H: Handler<P>, D: Driver> Engine<P, H, D> {
+    pub fn new(program: P, handler: H, driver: D, options: EngineOptions) -> Self {
         Self {
             program: Arc::new(program),
+            handler: Arc::new(handler),
             driver,
+            options,
             queued: Arc::new(Notify::new()),
         }
     }
@@ -67,36 +72,29 @@ impl<P: Program, D: Driver> Engine<P, D> {
         self.apply(instance, event, Cause::Named(event_id)).await
     }
 
-    /// Performs commands until `shutdown` completes, and then finishes those that it
-    /// has started. To stop at once, drop the future: other processes take over when the
-    /// leases end. The handler can keep a clone of this engine, to send events.
-    pub async fn run<H: Handler<P>>(
+    /// Sends the event, and then performs the commands of every instance of the program
+    /// until it is dropped. That stops the running ones too: they are due again when
+    /// their leases end. Returns only if the event could not be sent.
+    pub async fn run(
         &self,
-        handler: H,
-        options: RunOptions,
-        shutdown: impl Future<Output = ()>,
-    ) {
-        let handler = Arc::new(handler);
-        let mut shutdown = pin!(shutdown);
+        instance: &Instance,
+        event: P::Event,
+    ) -> Result<Infallible, Error<D::Error>> {
+        self.send(instance, event).await?;
         let mut running = JoinSet::new();
         loop {
             // Created before the claim, so that it also sees a task queued during it.
             let queued = self.queued.notified();
-            let free = options.concurrency.get() - running.len();
+            let free = self.options.concurrency.get() - running.len();
             if free > 0 {
-                self.start(&handler, options, free, &mut running).await;
+                self.start(free, &mut running).await;
             }
-            let has_room = running.len() < options.concurrency.get();
+            let has_room = running.len() < self.options.concurrency.get();
             tokio::select! {
-                biased;
-                () = &mut shutdown => break,
                 Some(ended) = running.join_next() => log_panic(ended),
                 () = queued, if has_room => {}
-                () = sleep(options.poll_interval), if has_room => {}
+                () = sleep(self.options.poll_interval), if has_room => {}
             }
-        }
-        while let Some(ended) = running.join_next().await {
-            log_panic(ended);
         }
     }
 
@@ -160,24 +158,16 @@ impl<P: Program, D: Driver> Engine<P, D> {
             .map_err(Error::Driver)
     }
 
-    async fn start<H: Handler<P>>(
-        &self,
-        handler: &Arc<H>,
-        options: RunOptions,
-        limit: usize,
-        running: &mut JoinSet<()>,
-    ) {
+    async fn start(&self, limit: usize, running: &mut JoinSet<()>) {
         let program = self.program.id();
-        let lease_end = Instant::now() + options.lease;
-        let claim = self.driver.claim(&program, limit, options.lease);
+        let lease_end = Instant::now() + self.options.lease;
+        let claim = self.driver.claim(&program, limit, self.options.lease);
         match claim.await {
             Ok(tasks) => {
                 for task in tasks {
-                    let (engine, handler) = (self.clone(), handler.clone());
+                    let engine = self.clone();
                     running.spawn(async move {
-                        if let Err(error) =
-                            engine.process(&*handler, options, &task, lease_end).await
-                        {
+                        if let Err(error) = engine.process(&task, lease_end).await {
                             log_error(&task, &error, "could not store the result of a task");
                         }
                     });
@@ -189,30 +179,24 @@ impl<P: Program, D: Driver> Engine<P, D> {
         }
     }
 
-    async fn process<H: Handler<P>>(
-        &self,
-        handler: &H,
-        options: RunOptions,
-        task: &ClaimedTask,
-        lease_end: Instant,
-    ) -> Result<(), Error<D::Error>> {
+    async fn process(&self, task: &ClaimedTask, lease_end: Instant) -> Result<(), Error<D::Error>> {
         let command = match serde_json::from_str(&task.command) {
             Ok(command) => command,
             // Probably queued by a newer release. This process will not learn to
             // read it, but one of that release can.
             Err(error) => {
                 log_error(task, &error, "left a task for another release");
-                let delay = options.max_backoff;
+                let delay = self.options.max_backoff;
                 return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
-        let max_attempts = task.max_attempts.unwrap_or(options.max_attempts).get();
+        let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
         if task.attempt > max_attempts {
             let event = self.program.failed(command, Failure::Interrupted);
-            return self.finish(options, task, Some(event)).await;
+            return self.finish(task, Some(event)).await;
         }
 
-        let handled = handler.handle(Task {
+        let handled = self.handler.handle(Task {
             id: task.id,
             instance: task.instance.clone(),
             attempt: task.attempt,
@@ -221,38 +205,38 @@ impl<P: Program, D: Driver> Engine<P, D> {
         let result = tokio::select! {
             biased;
             result = handled => result,
-            () = self.hold(options, task.lease(), lease_end) => {
+            () = self.hold(task.lease(), lease_end) => {
                 tracing::warn!(task = %task.id, "stopped a task whose lease was lost");
                 return Ok(());
             }
         };
         match result {
-            Ok(event) => self.finish(options, task, event).await,
+            Ok(event) => self.finish(task, event).await,
             Err(error) => {
                 log_error(task, &error, "an attempt at a task failed");
                 if task.attempt < max_attempts {
-                    let delay = backoff(options, task.attempt);
+                    let delay = self.backoff(task.attempt);
                     return self.reschedule(task, delay, AttemptUse::Counts).await;
                 }
                 let failure = Failure::Failed(error.to_string());
                 let command = serde_json::from_str(&task.command).map_err(Error::Decode)?;
                 let event = self.program.failed(command, failure);
-                self.finish(options, task, Some(event)).await
+                self.finish(task, Some(event)).await
             }
         }
     }
 
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
     /// it may be, because the driver has not answered for too long.
-    async fn hold(&self, options: RunOptions, lease: Lease, mut lease_end: Instant) {
+    async fn hold(&self, lease: Lease, mut lease_end: Instant) {
         loop {
-            sleep(options.lease / 3).await;
+            sleep(self.options.lease / 3).await;
             let renewed_at = Instant::now();
             let renewal = self
                 .driver
-                .reschedule(lease, options.lease, AttemptUse::Counts);
+                .reschedule(lease, self.options.lease, AttemptUse::Counts);
             match timeout_at(lease_end, renewal).await {
-                Ok(Ok(true)) => lease_end = renewed_at + options.lease,
+                Ok(Ok(true)) => lease_end = renewed_at + self.options.lease,
                 Ok(Ok(false)) | Err(_) => return,
                 Ok(Err(_)) if Instant::now() >= lease_end => return,
                 Ok(Err(error)) => {
@@ -266,11 +250,10 @@ impl<P: Program, D: Driver> Engine<P, D> {
     /// work that is done. Repeating is safe, as a stored result ends the lease.
     async fn finish(
         &self,
-        options: RunOptions,
         task: &ClaimedTask,
         event: Option<P::Event>,
     ) -> Result<(), Error<D::Error>> {
-        let deadline = Instant::now() + options.lease;
+        let deadline = Instant::now() + self.options.lease;
         loop {
             let result = match &event {
                 Some(event) => {
@@ -286,7 +269,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
             match result {
                 Err(error) if Instant::now() < deadline => {
                     log_error(task, &error, "will try again to store the result of a task");
-                    sleep(options.poll_interval).await;
+                    sleep(self.options.poll_interval).await;
                 }
                 result => return result,
             }
@@ -303,12 +286,12 @@ impl<P: Program, D: Driver> Engine<P, D> {
         rescheduled.await.map_err(Error::Driver)?;
         Ok(())
     }
-}
 
-fn backoff(options: RunOptions, attempt: u32) -> Duration {
-    let factor = 2u32.saturating_pow(attempt - 1);
-    let backoff = options.min_backoff.saturating_mul(factor);
-    backoff.min(options.max_backoff)
+    fn backoff(&self, attempt: u32) -> Duration {
+        let factor = 2u32.saturating_pow(attempt - 1);
+        let backoff = self.options.min_backoff.saturating_mul(factor);
+        backoff.min(self.options.max_backoff)
+    }
 }
 
 /// The task of a panicked handler stays leased, so it is tried again once that ends.

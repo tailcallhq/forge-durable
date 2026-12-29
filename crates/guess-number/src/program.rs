@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use durable::{Cmd, Failure, Program, ProgramId};
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +23,6 @@ pub enum Game {
     Deciding {
         name: String,
     },
-    Leaving,
     Over,
 }
 
@@ -79,19 +80,27 @@ impl Program for GuessNumber {
             ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
-                "n" => (Cmd::run(Command::Exit), Game::Leaving),
+                "n" => (exit(), Game::Over),
                 _ => (ask("Please answer y or n:"), Game::Deciding { name }),
             },
-            (Event::Left, _) => (Cmd::run(Command::Exit), Game::Leaving),
-            (Event::Exited, Game::Leaving) => (Cmd::none(), Game::Over),
+            (Event::Left, _) => (exit(), Game::Over),
             // Such as a start while a game is running: it goes on where it was.
             (_, game) => (Cmd::none(), game),
         }
     }
 
-    fn failed(&self, _: Command, _: Failure) -> Event {
-        Event::Left
+    fn failed(&self, command: Command, _: Failure) -> Event {
+        match command {
+            // It never reports back, as it ends the process.
+            Command::Exit => Event::Exited,
+            _ => Event::Left,
+        }
     }
+}
+
+/// Once, so that it does not end the next game too.
+fn exit() -> Cmd<Command> {
+    Cmd::run(Command::Exit).max_attempts(NonZeroU32::MIN)
 }
 
 fn ask(question: impl Into<String>) -> Cmd<Command> {
@@ -149,19 +158,22 @@ mod tests {
         let picking = Game::Picking { name: "Ada".into() };
         let pick = Cmd::run(Command::PickNumber);
         assert_eq!(answer("y", deciding()), (pick, picking));
-        let exit = Cmd::run(Command::Exit);
-        assert_eq!(answer("n", deciding()), (exit, Game::Leaving));
+        assert_eq!(answer("n", deciding()), (exit(), Game::Over));
         let again = ask("Please answer y or n:");
         assert_eq!(answer("maybe", deciding()), (again, deciding()));
     }
 
     #[test]
     fn is_over_once_the_player_has_left() {
-        let exit = Cmd::run(Command::Exit);
         let left = GuessNumber.update(Event::Left, guessing());
-        assert_eq!(left, (exit, Game::Leaving));
-        let over = GuessNumber.update(Event::Exited, Game::Leaving);
-        assert_eq!(over, (Cmd::none(), Game::Over));
+        assert_eq!(left, (exit(), Game::Over));
+    }
+
+    #[test]
+    fn the_exit_of_the_last_game_does_not_end_the_next_one() {
+        let exited = GuessNumber.failed(Command::Exit, Failure::Interrupted);
+        let next = GuessNumber.update(exited, Game::Naming);
+        assert_eq!(next, (Cmd::none(), Game::Naming));
     }
 
     #[test]

@@ -5,10 +5,12 @@ The [README](../README.md) has an example to start from.
 ## How it works
 
 1. `Engine::send` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
-2. `Engine::run` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
+2. `Engine::run` sends an event of its own, and then claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
 3. The event that the handler returns goes through step 1, and the same commit removes the task. So each result is applied exactly once.
 
-If a process dies, its leases end and others take over. Any number of processes can send events, run commands, or both. One that only sends events, such as an API server, needs no handler.
+If a process dies, its leases end and others take over. Any number of processes can send events, run commands, or both. One that has to answer at once, such as an API server, uses `send`: the commands wait for a process that calls `run`.
+
+`run` goes on until you drop it. A deploy therefore stops the commands that are running. They start again once their leases end, and one that is limited to a single attempt counts as failed.
 
 ## What a program can rely on
 

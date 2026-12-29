@@ -1,13 +1,12 @@
 //! A whole program on Postgres, in several workers that share only the database.
 
 use std::convert::Infallible;
-use std::future::pending;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use durable::{
-    Cmd, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId,
-    RunOptions, Task, UserId,
+    Cmd, Engine, EngineOptions, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program,
+    ProgramId, Task, UserId,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -20,7 +19,7 @@ const LIMITS: Limits = Limits {
     max_connections: 10,
 };
 
-const OPTIONS: RunOptions = RunOptions {
+const OPTIONS: EngineOptions = EngineOptions {
     concurrency: NonZeroUsize::new(4).unwrap(),
     lease: Duration::from_millis(500),
     poll_interval: Duration::from_millis(20),
@@ -96,24 +95,18 @@ impl Handler<Squares> for Multiply {
     }
 }
 
-async fn engine(id: &ProgramId) -> Engine<Squares, Postgres> {
+async fn engine(id: &ProgramId) -> Engine<Squares, Multiply, Postgres> {
     let url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
     let postgres = Postgres::new(&url, LIMITS).unwrap();
     postgres.migrate().await.unwrap();
     let id = id.clone();
-    Engine::new(Squares { id }, postgres)
+    Engine::new(Squares { id }, Multiply, postgres, OPTIONS)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn several_workers_apply_every_result_once() {
     let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
-    for _ in 0..3 {
-        let engine = engine(&id).await;
-        tokio::spawn(async move { engine.run(Multiply, OPTIONS, pending()).await });
-    }
-
-    let engine = engine(&id).await;
     let instance = Instance {
         owner: Owner {
             org_id: OrgId::new("org".into()).unwrap(),
@@ -121,6 +114,13 @@ async fn several_workers_apply_every_result_once() {
         },
         id: InstanceId::new("squares".into()).unwrap(),
     };
+    for _ in 0..3 {
+        let (engine, instance) = (engine(&id).await, instance.clone());
+        let nothing = Event::Requested(0);
+        tokio::spawn(async move { engine.run(&instance, nothing).await });
+    }
+
+    let engine = engine(&id).await;
     for _ in 0..2 {
         let requested = engine.send_once(&instance, Uuid::nil(), Event::Requested(30));
         requested.await.unwrap();

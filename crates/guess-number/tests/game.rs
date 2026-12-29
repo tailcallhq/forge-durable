@@ -7,7 +7,7 @@ use std::time::Duration;
 use pretty_assertions::assert_eq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 struct Player {
     process: Child,
@@ -62,4 +62,12 @@ async fn a_killed_game_goes_on_where_it_was() {
     player.types("n").await;
     let ended = timeout(Duration::from_secs(20), player.process.wait());
     assert!(ended.await.unwrap().unwrap().success());
+
+    // The next game outlives the exit of this one, whose lease ends after a second.
+    let mut player = Player::start(dir.path());
+    assert_eq!(player.reads().await, "What is your name?");
+    sleep(Duration::from_secs(3)).await;
+    player.types("Bob").await;
+    let question = "Dear Bob, please guess a number from 1 to 5:";
+    assert_eq!(player.reads().await, question);
 }

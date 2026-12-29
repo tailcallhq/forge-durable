@@ -66,18 +66,21 @@ impl Program for GuessNumber {
             ),
             (Event::Answered(answer), Game::Deciding { name }) => match answer.as_str() {
                 "y" => (Cmd::run(Command::PickNumber), Game::Picking { name }),
-                "n" => (Cmd::run(Command::Exit), Game::Leaving),
+                "n" => (exit(), Game::Over),
                 _ => (ask("Please answer y or n:"), Game::Deciding { name }),
             },
-            (Event::Left, _) => (Cmd::run(Command::Exit), Game::Leaving),
-            (Event::Exited, Game::Leaving) => (Cmd::none(), Game::Over),
+            (Event::Left, _) => (exit(), Game::Over),
             // Such as a start while a game is running: it goes on where it was.
             (_, game) => (Cmd::none(), game),
         }
     }
 
-    fn failed(&self, _: Command, _: Failure) -> Event {
-        Event::Left
+    fn failed(&self, command: Command, _: Failure) -> Event {
+        match command {
+            // It never reports back, as it ends the process.
+            Command::Exit => Event::Exited,
+            _ => Event::Left,
+        }
     }
 }
 ```
@@ -102,31 +105,24 @@ impl Handler<GuessNumber> for GameHandler {
                 }
             }
             Command::PickNumber => Event::Picked(rand::random_range(1..=5)),
-            Command::Exit => {
-                self.exit.notify_one();
-                Event::Exited
-            }
+            Command::Exit => std::process::exit(0),
         };
         Ok(Some(event))
     }
 }
 ```
 
-The engine stores the game, here in a JSON file, and runs the commands until the player wants to exit:
+The engine brings them together. It stores the game, here in a JSON file, and `run` sends the first event and then performs commands until the process ends:
 
 ```rust
 #[tokio::main]
-async fn main() -> Result<(), Error<durable_json::Error>> {
+async fn main() -> Result<Infallible, Error<durable_json::Error>> {
     // The engine reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json"));
-    engine.send(&game(), Event::Started).await?;
-
-    let exit = Arc::new(Notify::new());
-    let handler = GameHandler::new(exit.clone());
-    engine.run(handler, OPTIONS, exit.notified()).await;
-    Ok(())
+    let driver = JsonFile::new("guess-number.json");
+    let engine = Engine::new(GuessNumber, GameHandler::new(), driver, OPTIONS);
+    engine.run(&game(), Event::Started).await
 }
 ```
 
