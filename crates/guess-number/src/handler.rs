@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::Arc;
 
-use durable::{Handler, Task};
+use durable::{Context, Handler, Task};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin, stdin};
 use tokio::sync::{Mutex, Notify};
 
@@ -23,7 +23,7 @@ impl GameHandler {
 impl Handler<GuessNumber> for GameHandler {
     type Error = io::Error;
 
-    async fn handle(&self, task: Task<Command>) -> io::Result<Option<Event>> {
+    async fn handle(&self, ctx: &Context<Event>, task: Task<Command>) -> io::Result<()> {
         let event = match task.command {
             Command::Say(message) => {
                 println!("{message}");
@@ -42,6 +42,7 @@ impl Handler<GuessNumber> for GameHandler {
                 Event::Exited
             }
         };
-        Ok(Some(event))
+        ctx.dispatch(event);
+        Ok(())
     }
 }

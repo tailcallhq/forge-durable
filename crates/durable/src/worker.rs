@@ -4,12 +4,17 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Driver, Engine, Error, Failure, Handler, Lease, Program, Task,
+    AttemptUse, Cause, ClaimedTask, Context, Driver, Engine, Error, Failure, Handler, Lease,
+    Program, Task,
 };
+
+/// Of events that are applied in one commit while their handler still runs.
+const MAX_BATCH: usize = 100;
 
 /// The binary fills these in from its config.
 #[derive(Debug, Clone, Copy)]
@@ -121,25 +126,27 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
         if task.attempt > max_attempts {
             let event = self.engine.program().failed(command, Failure::Interrupted);
-            return self.finish(task, Some(event)).await;
+            return self.finish(task, &[event]).await;
         }
 
-        let handled = self.handler.handle(Task {
+        let (ctx, events) = Context::channel();
+        let attempt = Task {
             id: task.id,
             instance: task.instance.clone(),
             attempt: task.attempt,
             command,
-        });
-        let result = tokio::select! {
+        };
+        let handled = self.handler.handle(&ctx, attempt);
+        let (result, last_events) = tokio::select! {
             biased;
-            result = handled => result,
+            performed = self.perform(task, handled, events) => performed?,
             () = self.hold(task.lease(), lease_end) => {
                 tracing::warn!(task = %task.id, "stopped a task whose lease was lost");
                 return Ok(());
             }
         };
         match result {
-            Ok(event) => self.finish(task, event).await,
+            Ok(()) => self.finish(task, &last_events).await,
             Err(error) => {
                 log_error(task, &error, "an attempt at a task failed");
                 if task.attempt < max_attempts {
@@ -149,9 +156,49 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
                 let failure = Failure::Failed(error.to_string());
                 let command = serde_json::from_str(&task.command).map_err(Error::Decode)?;
                 let event = self.engine.program().failed(command, failure);
-                self.finish(task, Some(event)).await
+                self.finish(task, &[event]).await
             }
         }
+    }
+
+    /// Applies the events of a handler while it runs. Returns its result with the events
+    /// that are left, which the commit that removes the task can apply. After an error
+    /// none are left, as the task may stay.
+    async fn perform(
+        &self,
+        task: &ClaimedTask,
+        handled: impl Future<Output = Result<(), H::Error>>,
+        mut events: UnboundedReceiver<P::Event>,
+    ) -> Result<(Result<(), H::Error>, Vec<P::Event>), Error<D::Error>> {
+        let mut handled = pin!(handled);
+        let result = loop {
+            let mut batch = Vec::new();
+            // Looks at the handler first: if it is done, its last events are left.
+            tokio::select! {
+                biased;
+                result = &mut handled => break result,
+                _ = events.recv_many(&mut batch, MAX_BATCH) => {}
+            }
+            let mut stored = pin!(self.store(task, &batch, Cause::Unnamed));
+            tokio::select! {
+                biased;
+                result = &mut handled => {
+                    stored.await?;
+                    break result;
+                }
+                stored = &mut stored => stored?,
+            }
+        };
+
+        let mut left = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            left.push(event);
+        }
+        if result.is_err() && !left.is_empty() {
+            self.store(task, &left, Cause::Unnamed).await?;
+            left.clear();
+        }
+        Ok((result, left))
     }
 
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
@@ -173,25 +220,28 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         }
     }
 
+    /// Applies the events and removes the task. Repeating is safe, as a stored result
+    /// ends the lease.
+    async fn finish(&self, task: &ClaimedTask, events: &[P::Event]) -> Result<(), Error<D::Error>> {
+        self.store(task, events, Cause::Task(task.lease())).await
+    }
+
     /// Tries for the length of a lease, so that a short outage does not throw away
-    /// work that is done. Repeating is safe, as a stored result ends the lease.
-    async fn finish(
+    /// work that is done. Without events, it only removes the task.
+    async fn store(
         &self,
         task: &ClaimedTask,
-        event: Option<P::Event>,
+        events: &[P::Event],
+        cause: Cause,
     ) -> Result<(), Error<D::Error>> {
         let deadline = Instant::now() + self.options.lease;
         loop {
-            let result = match &event {
-                Some(event) => {
-                    let cause = Cause::Task(task.lease());
-                    let applied = self.engine.apply(&task.instance, event.clone(), cause);
-                    applied.await.map(|_| ())
-                }
-                None => {
-                    let finished = self.engine.driver().finish(task.lease());
-                    finished.await.map(|_| ()).map_err(Error::Driver)
-                }
+            let result = if events.is_empty() {
+                let finished = self.engine.driver().finish(task.lease());
+                finished.await.map(|_| ()).map_err(Error::Driver)
+            } else {
+                let applied = self.engine.apply(&task.instance, events, cause);
+                applied.await.map(|_| ())
             };
             match result {
                 Err(error) if Instant::now() < deadline => {

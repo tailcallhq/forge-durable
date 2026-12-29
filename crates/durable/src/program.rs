@@ -2,6 +2,7 @@ use std::future::Future;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
 use crate::{Cmd, Instance, ProgramId};
@@ -43,12 +44,38 @@ pub trait Handler<P: Program>: Send + Sync + 'static {
     /// Only for failures worth retrying. Report a permanent one as an event.
     type Error: std::error::Error + Send;
 
-    /// May run again for the same task unless it is limited to one attempt, so its
-    /// side effects should be idempotent by [`Task::id`]. `None` reports nothing.
+    /// Reports what happened through [`Context::dispatch`]. May run again for the same
+    /// task unless it is limited to one attempt, so its side effects should be
+    /// idempotent by [`Task::id`].
     fn handle(
         &self,
+        ctx: &Context<P::Event>,
         task: Task<P::Command>,
-    ) -> impl Future<Output = Result<Option<P::Event>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// Passes events from a running [`Handler`] to the program. Each is applied as soon as
+/// possible, so it stays applied if the attempt fails later, and the next attempt may
+/// dispatch it again.
+#[derive(Debug)]
+pub struct Context<E> {
+    events: UnboundedSender<E>,
+}
+
+impl<E> Context<E> {
+    /// The receiver gets the events that are dispatched. The worker creates one for
+    /// each attempt, so you need this only to test a handler.
+    pub fn channel() -> (Self, UnboundedReceiver<E>) {
+        let (events, receiver) = unbounded_channel();
+        (Self { events }, receiver)
+    }
+
+    /// Reports an event for the instance of the task, and does not wait until it is
+    /// applied. The program gets the events of an attempt in this order.
+    pub fn dispatch(&self, event: E) {
+        // Fails only without a receiver: then nobody wants the event.
+        let _ = self.events.send(event);
+    }
 }
 
 /// One attempt at a command.

@@ -5,8 +5,8 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use durable::{
-    Cmd, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId, Task,
-    UserId, Worker, WorkerOptions,
+    Cmd, Context, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId,
+    Task, UserId, Worker, WorkerOptions,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -85,13 +85,14 @@ struct Multiply;
 impl Handler<Squares> for Multiply {
     type Error = Infallible;
 
-    async fn handle(&self, task: Task<Square>) -> Result<Option<Event>, Infallible> {
+    async fn handle(&self, ctx: &Context<Event>, task: Task<Square>) -> Result<(), Infallible> {
         let Square(n) = task.command;
         // The first attempt at every fifth one is never heard of again.
         if n % 5 == 0 && task.attempt == 1 {
             panic!("simulated crash");
         }
-        Ok(Some(Event::Squared(n * n)))
+        ctx.dispatch(Event::Squared(n * n));
+        Ok(())
     }
 }
 
