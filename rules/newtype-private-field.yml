@@ -1,0 +1,33 @@
+id: newtype-private-field
+language: Rust
+severity: error
+message: Keep the field of the newtype `$NAME` private.
+note: |
+  A newtype is a tuple struct with one field. Leave out the field's `pub`, and
+  offer only what callers need: a constructor such as `new` or a `From` impl,
+  and an accessor such as `as_str`. Then the type controls how it is built and
+  changed, like `durable::InstanceId`.
+rule:
+  kind: struct_item
+  all:
+    - has:
+        field: name
+        pattern: $NAME
+    - has:
+        kind: ordered_field_declaration_list
+        all:
+          - has:
+              kind: visibility_modifier
+          # The list holds the attributes, visibility and type of every field
+          # side by side, so a second type means a second field.
+          - not:
+              has:
+                nthChild:
+                  position: 2
+                  ofRule:
+                    not:
+                      any:
+                        - kind: attribute_item
+                        - kind: visibility_modifier
+                        - kind: line_comment
+                        - kind: block_comment

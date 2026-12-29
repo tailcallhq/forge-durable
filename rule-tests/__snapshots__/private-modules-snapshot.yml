@@ -1,0 +1,156 @@
+id: private-modules
+snapshots:
+  "#[cfg(test)]\nmod tests {\n    pub mod helpers {}\n}\n":
+    labels:
+    - source: pub mod helpers {}
+      style: primary
+      start: 29
+      end: 47
+    - source: pub
+      style: secondary
+      start: 29
+      end: 32
+    - source: helpers
+      style: secondary
+      start: 37
+      end: 44
+  "/// The item.\n#[cfg(unix)]\n#[path = \"other.rs\"]\npub mod item;\n":
+    labels:
+    - source: pub mod item;
+      style: primary
+      start: 48
+      end: 61
+    - source: pub
+      style: secondary
+      start: 48
+      end: 51
+    - source: item
+      style: secondary
+      start: 56
+      end: 60
+  "fn run() {\n    pub mod item {}\n}\n":
+    labels:
+    - source: pub mod item {}
+      style: primary
+      start: 15
+      end: 30
+    - source: pub
+      style: secondary
+      start: 15
+      end: 18
+    - source: item
+      style: secondary
+      start: 23
+      end: 27
+  "mod outer {\n    pub mod inner;\n}\n":
+    labels:
+    - source: pub mod inner;
+      style: primary
+      start: 16
+      end: 30
+    - source: pub
+      style: secondary
+      start: 16
+      end: 19
+    - source: inner
+      style: secondary
+      start: 24
+      end: 29
+  "pub mod item { pub struct Item; }":
+    labels:
+    - source: pub mod item { pub struct Item; }
+      style: primary
+      start: 0
+      end: 33
+    - source: pub
+      style: secondary
+      start: 0
+      end: 3
+    - source: item
+      style: secondary
+      start: 8
+      end: 12
+  "pub mod item {}":
+    labels:
+    - source: pub mod item {}
+      style: primary
+      start: 0
+      end: 15
+    - source: pub
+      style: secondary
+      start: 0
+      end: 3
+    - source: item
+      style: secondary
+      start: 8
+      end: 12
+  pub mod item;:
+    labels:
+    - source: pub mod item;
+      style: primary
+      start: 0
+      end: 13
+    - source: pub
+      style: secondary
+      start: 0
+      end: 3
+    - source: item
+      style: secondary
+      start: 8
+      end: 12
+  pub(crate) mod item;:
+    labels:
+    - source: pub(crate) mod item;
+      style: primary
+      start: 0
+      end: 20
+    - source: pub(crate)
+      style: secondary
+      start: 0
+      end: 10
+    - source: item
+      style: secondary
+      start: 15
+      end: 19
+  "pub(in crate::item) mod item;":
+    labels:
+    - source: pub(in crate::item) mod item;
+      style: primary
+      start: 0
+      end: 29
+    - source: pub(in crate::item)
+      style: secondary
+      start: 0
+      end: 19
+    - source: item
+      style: secondary
+      start: 24
+      end: 28
+  pub(self) mod item;:
+    labels:
+    - source: pub(self) mod item;
+      style: primary
+      start: 0
+      end: 19
+    - source: pub(self)
+      style: secondary
+      start: 0
+      end: 9
+    - source: item
+      style: secondary
+      start: 14
+      end: 18
+  pub(super) mod item;:
+    labels:
+    - source: pub(super) mod item;
+      style: primary
+      start: 0
+      end: 20
+    - source: pub(super)
+      style: secondary
+      start: 0
+      end: 10
+    - source: item
+      style: secondary
+      start: 15
+      end: 19

@@ -1,0 +1,180 @@
+id: error-enum-name
+snapshots:
+  "#[cfg_attr(feature = \"std\", derive(Debug, thiserror::Error))]\nenum InvalidName { A }\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 62
+      end: 84
+    - source: InvalidName
+      style: secondary
+      start: 67
+      end: 78
+  "#[derive(\n    Debug,\n    ::thiserror::Error,\n)]\nenum InvalidName { A }\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 48
+      end: 70
+    - source: InvalidName
+      style: secondary
+      start: 53
+      end: 64
+  "#[derive(Debug)]\n#[derive(thiserror::Error)]\n#[derive(Clone)]\nenum InvalidName { A }\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 62
+      end: 84
+    - source: InvalidName
+      style: secondary
+      start: 67
+      end: 78
+  "#[derive(Debug, Error, Clone)]\npub(crate) enum InvalidName { A }\n":
+    labels:
+    - source: pub(crate) enum InvalidName { A }
+      style: primary
+      start: 31
+      end: 64
+    - source: InvalidName
+      style: secondary
+      start: 47
+      end: 58
+  "#[derive(Debug, thiserror::Error)]\npub enum InvalidName { A }\n":
+    labels:
+    - source: pub enum InvalidName { A }
+      style: primary
+      start: 35
+      end: 61
+    - source: InvalidName
+      style: secondary
+      start: 44
+      end: 55
+  "#[derive(ThisError)]\nenum InvalidName { A }\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 21
+      end: 43
+    - source: InvalidName
+      style: secondary
+      start: 26
+      end: 37
+  "#[derive(thiserror::Error)]\n/// Why the name is not valid.\n// A comment\n/* Another one */\n#[non_exhaustive]\npub enum InvalidName<T> { A(T) }\n":
+    labels:
+    - source: pub enum InvalidName<T> { A(T) }
+      style: primary
+      start: 108
+      end: 140
+    - source: InvalidName
+      style: secondary
+      start: 117
+      end: 128
+  "#[derive(thiserror::Error, Debug)]\nenum InvalidName { A }\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 35
+      end: 57
+    - source: InvalidName
+      style: secondary
+      start: 40
+      end: 51
+  "enum ApiError { A }":
+    labels:
+    - source: enum ApiError { A }
+      style: primary
+      start: 0
+      end: 19
+    - source: ApiError
+      style: secondary
+      start: 5
+      end: 13
+  "enum Errors { A }":
+    labels:
+    - source: enum Errors { A }
+      style: primary
+      start: 0
+      end: 17
+    - source: Errors
+      style: secondary
+      start: 5
+      end: 11
+  "enum InvalidName { A }\nstruct Between;\nimpl std::error::Error for InvalidName {}\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 0
+      end: 22
+    - source: InvalidName
+      style: secondary
+      start: 5
+      end: 16
+    - source: InvalidName
+      style: secondary
+      start: 66
+      end: 77
+    - source: impl std::error::Error for InvalidName {}
+      style: secondary
+      start: 39
+      end: 80
+  "enum InvalidName<T> { A(T) }\nimpl<T: std::fmt::Debug> std::error::Error for InvalidName<T> {}\n":
+    labels:
+    - source: enum InvalidName<T> { A(T) }
+      style: primary
+      start: 0
+      end: 28
+    - source: InvalidName
+      style: secondary
+      start: 5
+      end: 16
+    - source: InvalidName
+      style: secondary
+      start: 76
+      end: 87
+    - source: InvalidName<T>
+      style: secondary
+      start: 76
+      end: 90
+    - source: "impl<T: std::fmt::Debug> std::error::Error for InvalidName<T> {}"
+      style: secondary
+      start: 29
+      end: 93
+  "impl Error for InvalidName {}\nenum InvalidName { A }\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 30
+      end: 52
+    - source: InvalidName
+      style: secondary
+      start: 35
+      end: 46
+    - source: InvalidName
+      style: secondary
+      start: 15
+      end: 26
+    - source: impl Error for InvalidName {}
+      style: secondary
+      start: 0
+      end: 29
+  "mod inner {\n    #[derive(thiserror::Error)]\n    enum InvalidName { A }\n}\n":
+    labels:
+    - source: enum InvalidName { A }
+      style: primary
+      start: 48
+      end: 70
+    - source: InvalidName
+      style: secondary
+      start: 53
+      end: 64
+  "pub enum ParseErrors { A }":
+    labels:
+    - source: pub enum ParseErrors { A }
+      style: primary
+      start: 0
+      end: 26
+    - source: ParseErrors
+      style: secondary
+      start: 9
+      end: 20

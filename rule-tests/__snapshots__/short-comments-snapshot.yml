@@ -1,0 +1,583 @@
+id: short-comments
+snapshots:
+  "#[derive(Debug)]\n// 1\n// 2\n// 3\n// 4\n#[allow(dead_code)]\nstruct A;\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 17
+      end: 21
+    - source: |
+        #[derive(Debug)]
+        // 1
+        // 2
+        // 3
+        // 4
+        #[allow(dead_code)]
+        struct A;
+      style: secondary
+      start: 0
+      end: 67
+    - source: // 4
+      style: secondary
+      start: 32
+      end: 36
+    - source: // 3
+      style: secondary
+      start: 27
+      end: 31
+    - source: // 2
+      style: secondary
+      start: 22
+      end: 26
+  "/* 1\n * 2\n * 3\n */\nstruct A;\n":
+    labels:
+    - source: |-
+        /* 1
+         * 2
+         * 3
+         */
+      style: primary
+      start: 0
+      end: 18
+  "/* 1 */\n/* 2 */\n/* 3 */\n/* 4 */\nstruct A;\n":
+    labels:
+    - source: /* 1 */
+      style: primary
+      start: 0
+      end: 7
+    - source: |
+        /* 1 */
+        /* 2 */
+        /* 3 */
+        /* 4 */
+        struct A;
+      style: secondary
+      start: 0
+      end: 42
+    - source: /* 4 */
+      style: secondary
+      start: 24
+      end: 31
+    - source: /* 3 */
+      style: secondary
+      start: 16
+      end: 23
+    - source: /* 2 */
+      style: secondary
+      start: 8
+      end: 15
+  "/*! 1\n2\n\n*/\nstruct A;\n":
+    labels:
+    - source: |-
+        /*! 1
+        2
+
+        */
+      style: primary
+      start: 0
+      end: 11
+  "/** 1\n    2\n    3\n    4 */\nstruct A;\n":
+    labels:
+    - source: |-
+        /** 1
+            2
+            3
+            4 */
+      style: primary
+      start: 0
+      end: 26
+  "// 1\n// 2\n// 3\n// 4\n// 5\n// 6\n// 7\n// 8\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 0
+      end: 4
+    - source: |
+        // 1
+        // 2
+        // 3
+        // 4
+        // 5
+        // 6
+        // 7
+        // 8
+      style: secondary
+      start: 0
+      end: 40
+    - source: // 4
+      style: secondary
+      start: 15
+      end: 19
+    - source: // 3
+      style: secondary
+      start: 10
+      end: 14
+    - source: // 2
+      style: secondary
+      start: 5
+      end: 9
+  "// 1\n// 2\n// 3\n// 4\nstruct A;\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 0
+      end: 4
+    - source: |
+        // 1
+        // 2
+        // 3
+        // 4
+        struct A;
+      style: secondary
+      start: 0
+      end: 30
+    - source: // 4
+      style: secondary
+      start: 15
+      end: 19
+    - source: // 3
+      style: secondary
+      start: 10
+      end: 14
+    - source: // 2
+      style: secondary
+      start: 5
+      end: 9
+  "// 1\n// 2\n/// 3\n/// 4\nstruct A;\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 0
+      end: 4
+    - source: |
+        // 1
+        // 2
+        /// 3
+        /// 4
+        struct A;
+      style: secondary
+      start: 0
+      end: 32
+    - source: |
+        /// 4
+      style: secondary
+      start: 16
+      end: 22
+    - source: |
+        /// 3
+      style: secondary
+      start: 10
+      end: 16
+    - source: // 2
+      style: secondary
+      start: 5
+      end: 9
+  "//! 1\n//! 2\n\n//! 3\n//! 4\nstruct A;\n":
+    labels:
+    - source: |
+        //! 1
+      style: primary
+      start: 0
+      end: 6
+    - source: |
+        //! 4
+      style: secondary
+      start: 19
+      end: 25
+    - source: |
+        //! 3
+      style: secondary
+      start: 13
+      end: 19
+    - source: |
+        //! 2
+      style: secondary
+      start: 6
+      end: 12
+  "//! 1\n//! 2\n// 3\n// 4\nstruct A;\n":
+    labels:
+    - source: |
+        //! 1
+      style: primary
+      start: 0
+      end: 6
+    - source: |
+        //! 1
+        //! 2
+        // 3
+        // 4
+        struct A;
+      style: secondary
+      start: 0
+      end: 32
+    - source: // 4
+      style: secondary
+      start: 17
+      end: 21
+    - source: // 3
+      style: secondary
+      start: 12
+      end: 16
+    - source: |
+        //! 2
+      style: secondary
+      start: 6
+      end: 12
+  "//! 1\n//! 2\n//! 3\n//! 4\nstruct A;\n":
+    labels:
+    - source: |
+        //! 1
+      style: primary
+      start: 0
+      end: 6
+    - source: |
+        //! 1
+        //! 2
+        //! 3
+        //! 4
+        struct A;
+      style: secondary
+      start: 0
+      end: 34
+    - source: |
+        //! 4
+      style: secondary
+      start: 18
+      end: 24
+    - source: |
+        //! 3
+      style: secondary
+      start: 12
+      end: 18
+    - source: |
+        //! 2
+      style: secondary
+      start: 6
+      end: 12
+  "/// 1\n///\n/// 3\n///\nstruct A;\n":
+    labels:
+    - source: |
+        /// 1
+      style: primary
+      start: 0
+      end: 6
+    - source: |
+        /// 1
+        ///
+        /// 3
+        ///
+        struct A;
+      style: secondary
+      start: 0
+      end: 30
+    - source: |
+        ///
+      style: secondary
+      start: 16
+      end: 20
+    - source: |
+        /// 3
+      style: secondary
+      start: 10
+      end: 16
+    - source: |
+        ///
+      style: secondary
+      start: 6
+      end: 10
+  "/// 1\n/// 2\n\n/// 3\n/// 4\nstruct A;\n":
+    labels:
+    - source: |
+        /// 1
+      style: primary
+      start: 0
+      end: 6
+    - source: |
+        /// 4
+      style: secondary
+      start: 19
+      end: 25
+    - source: |
+        /// 3
+      style: secondary
+      start: 13
+      end: 19
+    - source: |
+        /// 2
+      style: secondary
+      start: 6
+      end: 12
+  "/// 1\n/// 2\n/// 3\n/// 4\nstruct A;\n":
+    labels:
+    - source: |
+        /// 1
+      style: primary
+      start: 0
+      end: 6
+    - source: |
+        /// 1
+        /// 2
+        /// 3
+        /// 4
+        struct A;
+      style: secondary
+      start: 0
+      end: 34
+    - source: |
+        /// 4
+      style: secondary
+      start: 18
+      end: 24
+    - source: |
+        /// 3
+      style: secondary
+      start: 12
+      end: 18
+    - source: |
+        /// 2
+      style: secondary
+      start: 6
+      end: 12
+  "/// ```\n/// 2\n/// 3\n/// ```\nstruct A;\n":
+    labels:
+    - source: |
+        /// ```
+      style: primary
+      start: 0
+      end: 8
+    - source: |
+        /// ```
+        /// 2
+        /// 3
+        /// ```
+        struct A;
+      style: secondary
+      start: 0
+      end: 38
+    - source: |
+        /// ```
+      style: secondary
+      start: 20
+      end: 28
+    - source: |
+        /// 3
+      style: secondary
+      start: 14
+      end: 20
+    - source: |
+        /// 2
+      style: secondary
+      start: 8
+      end: 14
+  "enum A {\n    B,\n    /// 1\n    /// 2\n    /// 3\n    /// 4\n    C,\n}\n":
+    labels:
+    - source: |
+        /// 1
+      style: primary
+      start: 20
+      end: 26
+    - source: |-
+        {
+            B,
+            /// 1
+            /// 2
+            /// 3
+            /// 4
+            C,
+        }
+      style: secondary
+      start: 7
+      end: 64
+    - source: |
+        /// 4
+      style: secondary
+      start: 50
+      end: 56
+    - source: |
+        /// 3
+      style: secondary
+      start: 40
+      end: 46
+    - source: |
+        /// 2
+      style: secondary
+      start: 30
+      end: 36
+  "fn f() {\n    // 1\n    // 2\n    // 3\n    // 4\n    g();\n}\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 13
+      end: 17
+    - source: |-
+        {
+            // 1
+            // 2
+            // 3
+            // 4
+            g();
+        }
+      style: secondary
+      start: 7
+      end: 55
+    - source: // 4
+      style: secondary
+      start: 40
+      end: 44
+    - source: // 3
+      style: secondary
+      start: 31
+      end: 35
+    - source: // 2
+      style: secondary
+      start: 22
+      end: 26
+  "fn f() {\n    g()\n    // 1\n    // 2\n    // 3\n    // 4\n}\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 21
+      end: 25
+    - source: |-
+        {
+            g()
+            // 1
+            // 2
+            // 3
+            // 4
+        }
+      style: secondary
+      start: 7
+      end: 54
+    - source: // 4
+      style: secondary
+      start: 48
+      end: 52
+    - source: // 3
+      style: secondary
+      start: 39
+      end: 43
+    - source: // 2
+      style: secondary
+      start: 30
+      end: 34
+  "fn f() {\n    let a = 1; // Not part of it\n    // 1\n    // 2\n    // 3\n    // 4\n}\n":
+    labels:
+    - source: // Not part of it
+      style: primary
+      start: 24
+      end: 41
+    - source: |-
+        {
+            let a = 1; // Not part of it
+            // 1
+            // 2
+            // 3
+            // 4
+        }
+      style: secondary
+      start: 7
+      end: 79
+    - source: // 3
+      style: secondary
+      start: 64
+      end: 68
+    - source: // 2
+      style: secondary
+      start: 55
+      end: 59
+    - source: // 1
+      style: secondary
+      start: 46
+      end: 50
+  "fn f() {\n    match a {\n        // 1\n        // 2\n        // 3\n        // 4\n        B => {}\n    }\n}\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 31
+      end: 35
+    - source: |-
+        {
+                // 1
+                // 2
+                // 3
+                // 4
+                B => {}
+            }
+      style: secondary
+      start: 21
+      end: 96
+    - source: // 4
+      style: secondary
+      start: 70
+      end: 74
+    - source: // 3
+      style: secondary
+      start: 57
+      end: 61
+    - source: // 2
+      style: secondary
+      start: 44
+      end: 48
+  "impl A {\n    /// 1\n    /// 2\n    /// 3\n    /// 4\n    fn f() {}\n}\n":
+    labels:
+    - source: |
+        /// 1
+      style: primary
+      start: 13
+      end: 19
+    - source: |-
+        {
+            /// 1
+            /// 2
+            /// 3
+            /// 4
+            fn f() {}
+        }
+      style: secondary
+      start: 7
+      end: 64
+    - source: |
+        /// 4
+      style: secondary
+      start: 43
+      end: 49
+    - source: |
+        /// 3
+      style: secondary
+      start: 33
+      end: 39
+    - source: |
+        /// 2
+      style: secondary
+      start: 23
+      end: 29
+  "json!({\n    // 1\n    // 2\n    // 3\n    // 4\n    \"a\": 1\n});\n":
+    labels:
+    - source: // 1
+      style: primary
+      start: 12
+      end: 16
+    - source: |-
+        {
+            // 1
+            // 2
+            // 3
+            // 4
+            "a": 1
+        }
+      style: secondary
+      start: 6
+      end: 56
+    - source: // 4
+      style: secondary
+      start: 39
+      end: 43
+    - source: // 3
+      style: secondary
+      start: 30
+      end: 34
+    - source: // 2
+      style: secondary
+      start: 21
+      end: 25

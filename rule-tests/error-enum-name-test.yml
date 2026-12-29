@@ -1,0 +1,101 @@
+id: error-enum-name
+valid:
+  # Named `Error`
+  - |
+    #[derive(Debug, thiserror::Error)]
+    pub enum Error { A }
+  - |
+    enum Error { A }
+    impl std::error::Error for Error {}
+  # Structs keep their names
+  - |
+    #[derive(Debug, thiserror::Error)]
+    #[error("failed")]
+    pub struct MigrationError;
+  - |
+    pub struct ParseError;
+    impl std::error::Error for ParseError {}
+  # Not error enums
+  - |
+    #[derive(Debug, Clone)]
+    enum Color { Red }
+  - enum ErrorKind { Io }
+  - enum Terror { Mild }
+  - |
+    /// Not a thiserror::Error, and not derive(Error)
+    #[doc = "Error"]
+    #[derive(Debug, MyError2)]
+    enum Color { Red }
+  - |
+    enum Color { Red }
+    impl TryFrom<u8> for Color { type Error = Error; }
+    impl From<Error> for Color {}
+    impl Error for Other {}
+  # The derive belongs to the item before
+  - |
+    #[derive(Debug, thiserror::Error)]
+    #[error("failed")]
+    struct Failed;
+    // A comment
+    #[derive(Debug)]
+    enum Color { Red }
+  # A type with the same name in another module
+  - |
+    mod a { pub enum Shape { Round } }
+    mod b { pub struct Shape; impl std::error::Error for Shape {} }
+invalid:
+  # Derives, in any position
+  - |
+    #[derive(Debug, thiserror::Error)]
+    pub enum InvalidName { A }
+  - |
+    #[derive(thiserror::Error, Debug)]
+    enum InvalidName { A }
+  - |
+    #[derive(Debug, Error, Clone)]
+    pub(crate) enum InvalidName { A }
+  - |
+    #[derive(
+        Debug,
+        ::thiserror::Error,
+    )]
+    enum InvalidName { A }
+  - |
+    #[derive(ThisError)]
+    enum InvalidName { A }
+  - |
+    #[cfg_attr(feature = "std", derive(Debug, thiserror::Error))]
+    enum InvalidName { A }
+  # Other attributes and comments around the derive
+  - |
+    #[derive(Debug)]
+    #[derive(thiserror::Error)]
+    #[derive(Clone)]
+    enum InvalidName { A }
+  - |
+    #[derive(thiserror::Error)]
+    /// Why the name is not valid.
+    // A comment
+    /* Another one */
+    #[non_exhaustive]
+    pub enum InvalidName<T> { A(T) }
+  - |
+    mod inner {
+        #[derive(thiserror::Error)]
+        enum InvalidName { A }
+    }
+  # Manual impls, after or before the enum
+  - |
+    enum InvalidName { A }
+    struct Between;
+    impl std::error::Error for InvalidName {}
+  - |
+    impl Error for InvalidName {}
+    enum InvalidName { A }
+  - |
+    enum InvalidName<T> { A(T) }
+    impl<T: std::fmt::Debug> std::error::Error for InvalidName<T> {}
+  # Names
+  - enum ApiError { A }
+  - pub enum ParseErrors { A }
+  - enum Errors { A }

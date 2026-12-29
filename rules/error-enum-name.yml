@@ -1,0 +1,35 @@
+id: error-enum-name
+language: Rust
+severity: error
+message: Name this error enum `Error`, not `$NAME`.
+note: |
+  Every error enum is called exactly `Error`, and callers tell them apart by
+  path: `durable::Error`, `durable_postgres::Error`. If the crate already has an `Error`,
+  add variants to it. Do not add an
+  alias with the old name.
+rule:
+  kind: enum_item
+  all:
+    - has:
+        field: name
+        pattern: $NAME
+    - not:
+        has:
+          field: name
+          regex: ^Error$
+    - any:
+        - matches: error-type
+        # `impl Error for` it, in the same module.
+        - precedes: &impl
+            stopBy: end
+            all:
+              - matches: error-impl
+              - has:
+                  field: type
+                  any:
+                    - pattern: $NAME
+                    - kind: generic_type
+                      has:
+                        field: type
+                        pattern: $NAME
+        - follows: *impl

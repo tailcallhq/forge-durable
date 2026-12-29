@@ -1,0 +1,302 @@
+id: newtype-private-field
+snapshots:
+  "#[cfg(test)]\nmod tests {\n    struct Name(pub String);\n}\n":
+    labels:
+    - source: struct Name(pub String);
+      style: primary
+      start: 29
+      end: 53
+    - source: Name
+      style: secondary
+      start: 36
+      end: 40
+    - source: pub
+      style: secondary
+      start: 41
+      end: 44
+    - source: (pub String)
+      style: secondary
+      start: 40
+      end: 52
+  "#[derive(Debug)]\npub struct Name(\n    /// The name.\n    #[serde(rename = \"n\")]\n    // Trimmed.\n    pub String, /* the only field */\n);\n":
+    labels:
+    - source: |-
+        pub struct Name(
+            /// The name.
+            #[serde(rename = "n")]
+            // Trimmed.
+            pub String, /* the only field */
+        );
+      style: primary
+      start: 17
+      end: 134
+    - source: Name
+      style: secondary
+      start: 28
+      end: 32
+    - source: pub
+      style: secondary
+      start: 99
+      end: 102
+    - source: |-
+        (
+            /// The name.
+            #[serde(rename = "n")]
+            // Trimmed.
+            pub String, /* the only field */
+        )
+      style: secondary
+      start: 32
+      end: 133
+  "fn run() {\n    struct Name(pub String);\n}\n":
+    labels:
+    - source: struct Name(pub String);
+      style: primary
+      start: 15
+      end: 39
+    - source: Name
+      style: secondary
+      start: 22
+      end: 26
+    - source: pub
+      style: secondary
+      start: 27
+      end: 30
+    - source: (pub String)
+      style: secondary
+      start: 26
+      end: 38
+  "pub struct Callback(pub fn(u8, u8) -> u8);":
+    labels:
+    - source: pub struct Callback(pub fn(u8, u8) -> u8);
+      style: primary
+      start: 0
+      end: 42
+    - source: Callback
+      style: secondary
+      start: 11
+      end: 19
+    - source: pub
+      style: secondary
+      start: 20
+      end: 23
+    - source: (pub fn(u8, u8) -> u8)
+      style: secondary
+      start: 19
+      end: 41
+  "pub struct Items(pub HashMap<Uuid, Item>);":
+    labels:
+    - source: pub struct Items(pub HashMap<Uuid, Item>);
+      style: primary
+      start: 0
+      end: 42
+    - source: Items
+      style: secondary
+      start: 11
+      end: 16
+    - source: pub
+      style: secondary
+      start: 17
+      end: 20
+    - source: (pub HashMap<Uuid, Item>)
+      style: secondary
+      start: 16
+      end: 41
+  pub struct Name(pub String);:
+    labels:
+    - source: pub struct Name(pub String);
+      style: primary
+      start: 0
+      end: 28
+    - source: Name
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub
+      style: secondary
+      start: 16
+      end: 19
+    - source: (pub String)
+      style: secondary
+      start: 15
+      end: 27
+  "pub struct Name(pub String,);":
+    labels:
+    - source: pub struct Name(pub String,);
+      style: primary
+      start: 0
+      end: 29
+    - source: Name
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub
+      style: secondary
+      start: 16
+      end: 19
+    - source: (pub String,)
+      style: secondary
+      start: 15
+      end: 28
+  "pub struct Name(pub crate::item::Name);":
+    labels:
+    - source: pub struct Name(pub crate::item::Name);
+      style: primary
+      start: 0
+      end: 39
+    - source: Name
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub
+      style: secondary
+      start: 16
+      end: 19
+    - source: (pub crate::item::Name)
+      style: secondary
+      start: 15
+      end: 38
+  pub struct Name(pub(crate) String);:
+    labels:
+    - source: pub struct Name(pub(crate) String);
+      style: primary
+      start: 0
+      end: 35
+    - source: Name
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub(crate)
+      style: secondary
+      start: 16
+      end: 26
+    - source: (pub(crate) String)
+      style: secondary
+      start: 15
+      end: 34
+  "pub struct Name(pub(in crate::item) String);":
+    labels:
+    - source: pub struct Name(pub(in crate::item) String);
+      style: primary
+      start: 0
+      end: 44
+    - source: Name
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub(in crate::item)
+      style: secondary
+      start: 16
+      end: 35
+    - source: (pub(in crate::item) String)
+      style: secondary
+      start: 15
+      end: 43
+  pub struct Name(pub(super) String);:
+    labels:
+    - source: pub struct Name(pub(super) String);
+      style: primary
+      start: 0
+      end: 35
+    - source: Name
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub(super)
+      style: secondary
+      start: 16
+      end: 26
+    - source: (pub(super) String)
+      style: secondary
+      start: 15
+      end: 34
+  "pub struct Name<'a, const N: usize>(pub &'a [u8; N]);":
+    labels:
+    - source: "pub struct Name<'a, const N: usize>(pub &'a [u8; N]);"
+      style: primary
+      start: 0
+      end: 53
+    - source: Name
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub
+      style: secondary
+      start: 36
+      end: 39
+    - source: (pub &'a [u8; N])
+      style: secondary
+      start: 35
+      end: 52
+  "pub struct Pair(pub (u8, u8));":
+    labels:
+    - source: pub struct Pair(pub (u8, u8));
+      style: primary
+      start: 0
+      end: 30
+    - source: Pair
+      style: secondary
+      start: 11
+      end: 15
+    - source: pub
+      style: secondary
+      start: 16
+      end: 19
+    - source: (pub (u8, u8))
+      style: secondary
+      start: 15
+      end: 29
+  "pub struct Wrapper<R>(pub R) where R: Clone;":
+    labels:
+    - source: "pub struct Wrapper<R>(pub R) where R: Clone;"
+      style: primary
+      start: 0
+      end: 44
+    - source: Wrapper
+      style: secondary
+      start: 11
+      end: 18
+    - source: pub
+      style: secondary
+      start: 22
+      end: 25
+    - source: (pub R)
+      style: secondary
+      start: 21
+      end: 28
+  pub struct Wrapper<R>(pub R);:
+    labels:
+    - source: pub struct Wrapper<R>(pub R);
+      style: primary
+      start: 0
+      end: 29
+    - source: Wrapper
+      style: secondary
+      start: 11
+      end: 18
+    - source: pub
+      style: secondary
+      start: 22
+      end: 25
+    - source: (pub R)
+      style: secondary
+      start: 21
+      end: 28
+  struct Name(pub String);:
+    labels:
+    - source: struct Name(pub String);
+      style: primary
+      start: 0
+      end: 24
+    - source: Name
+      style: secondary
+      start: 7
+      end: 11
+    - source: pub
+      style: secondary
+      start: 12
+      end: 15
+    - source: (pub String)
+      style: secondary
+      start: 11
+      end: 23

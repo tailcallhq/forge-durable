@@ -1,0 +1,170 @@
+id: no-dyn-error
+snapshots:
+  "#[cfg(test)]\nmod tests {\n    struct Fake { cause: Option<Box<dyn Error>> }\n}\n":
+    labels:
+    - source: Error
+      style: primary
+      start: 65
+      end: 70
+    - source: dyn Error
+      style: secondary
+      start: 61
+      end: 70
+  "enum Error { Internal(#[source] Box<dyn std::error::Error>) }":
+    labels:
+    - source: std::error::Error
+      style: primary
+      start: 40
+      end: 57
+    - source: dyn std::error::Error
+      style: secondary
+      start: 36
+      end: 57
+  "fn chain(error: &dyn Error) {}":
+    labels:
+    - source: Error
+      style: primary
+      start: 21
+      end: 26
+    - source: dyn Error
+      style: secondary
+      start: 17
+      end: 26
+  "fn chain<'a>(error: &'a mut (dyn Error + 'a)) {}":
+    labels:
+    - source: Error
+      style: primary
+      start: 33
+      end: 38
+    - source: dyn Error
+      style: secondary
+      start: 29
+      end: 38
+  "fn run() -> Result<(), Box<dyn Error>> { Ok(()) }":
+    labels:
+    - source: Error
+      style: primary
+      start: 31
+      end: 36
+    - source: dyn Error
+      style: secondary
+      start: 27
+      end: 36
+  "fn run(cause: impl Into<Box<dyn Error>>) {}":
+    labels:
+    - source: Error
+      style: primary
+      start: 32
+      end: 37
+    - source: dyn Error
+      style: secondary
+      start: 28
+      end: 37
+  "impl Log for dyn Error {}":
+    labels:
+    - source: Error
+      style: primary
+      start: 17
+      end: 22
+    - source: dyn Error
+      style: secondary
+      start: 13
+      end: 22
+  type BoxError = Box<dyn (Error) + Send>;:
+    labels:
+    - source: Error
+      style: primary
+      start: 25
+      end: 30
+    - source: dyn (Error)
+      style: secondary
+      start: 20
+      end: 31
+    - source: (Error)
+      style: secondary
+      start: 24
+      end: 31
+  "type BoxError = Box<dyn ::std::error::Error>;":
+    labels:
+    - source: "::std::error::Error"
+      style: primary
+      start: 24
+      end: 43
+    - source: dyn ::std::error::Error
+      style: secondary
+      start: 20
+      end: 43
+  type BoxError = Box<dyn Error>;:
+    labels:
+    - source: Error
+      style: primary
+      start: 24
+      end: 29
+    - source: dyn Error
+      style: secondary
+      start: 20
+      end: 29
+  "type BoxError = Box<dyn Send + Sync + std::error::Error + 'static>;":
+    labels:
+    - source: std::error::Error
+      style: primary
+      start: 38
+      end: 55
+    - source: dyn Send + Sync + std::error::Error
+      style: secondary
+      start: 20
+      end: 55
+  type BoxError = Box<dyn StdError + Send>;:
+    labels:
+    - source: StdError
+      style: primary
+      start: 24
+      end: 32
+    - source: dyn StdError
+      style: secondary
+      start: 20
+      end: 32
+  "type BoxError = Box<dyn core::error::Error>;":
+    labels:
+    - source: core::error::Error
+      style: primary
+      start: 24
+      end: 42
+    - source: dyn core::error::Error
+      style: secondary
+      start: 20
+      end: 42
+  type BoxError = Box<dyn for<'a> Error + Send>;:
+    labels:
+    - source: Error
+      style: primary
+      start: 32
+      end: 37
+    - source: dyn for<'a> Error
+      style: secondary
+      start: 20
+      end: 37
+    - source: for<'a> Error
+      style: secondary
+      start: 24
+      end: 37
+  "type BoxError = Box<dyn std::error::Error + Send + Sync>;":
+    labels:
+    - source: std::error::Error
+      style: primary
+      start: 24
+      end: 41
+    - source: dyn std::error::Error
+      style: secondary
+      start: 20
+      end: 41
+  type Shared = Arc<dyn Error + Send + Sync>;:
+    labels:
+    - source: Error
+      style: primary
+      start: 22
+      end: 27
+    - source: dyn Error
+      style: secondary
+      start: 18
+      end: 27

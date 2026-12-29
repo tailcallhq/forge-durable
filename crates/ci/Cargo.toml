@@ -1,0 +1,12 @@
+[package]
+name = "ci"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# Only its test does something: it generates `.github/workflows/ci.yml`.
+[lib]
+path = "lib.rs"
+
+[dev-dependencies]
+gh-workflow.workspace = true

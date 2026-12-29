@@ -1,0 +1,69 @@
+id: errors-in-error-rs
+# These tests do not cover `ignores`: every snippet counts as a file with
+# another name than `error.rs`.
+valid:
+  - |
+    #[derive(Debug, Clone)]
+    pub struct Item;
+  - |
+    #[derive(Debug)]
+    enum Color { Red }
+  - enum ErrorKind { Io }
+  - struct Terror;
+  # Uses of errors, not definitions
+  - pub use error::Error;
+  - |
+    impl TryFrom<u8> for Color { type Error = Error; }
+    impl From<Error> for Color {}
+    impl Display for Error {}
+    impl Error {}
+  - 'fn fail() -> Result<(), Error> { Err(Error::Empty) }'
+  # Only looks like a derive
+  - |
+    /// Not a thiserror::Error, and not derive(Error)
+    #[doc = "Error"]
+    #[derive(Debug, MyError2)]
+    struct Color;
+invalid:
+  # Derives, in any position
+  - |
+    #[derive(Debug, thiserror::Error)]
+    pub struct InvalidName;
+  - |
+    #[derive(thiserror::Error, Debug)]
+    enum InvalidName { A }
+  - |
+    #[derive(Debug, Error, Clone)]
+    struct InvalidName(String);
+  - |
+    #[derive(Debug)]
+    #[derive(ThisError)]
+    /// Why the name is not valid.
+    // A comment
+    #[error("invalid")]
+    pub struct InvalidName<T> { value: T }
+  - |
+    #[cfg_attr(feature = "std", derive(Debug, thiserror::Error))]
+    struct InvalidName;
+  # Names
+  - enum Error { A }
+  - struct Error;
+  - pub struct ParseError;
+  - struct ParseErrors(Vec<String>);
+  # Manual impls
+  - |
+    struct InvalidName;
+    impl std::error::Error for InvalidName {}
+  - 'impl<T: Debug> Error for InvalidName<T> {}'
+  # In a function or a module, for example in tests
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[derive(Debug, thiserror::Error)]
+        struct StoreFailed;
+    }
+  - |
+    fn test() {
+        #[derive(Debug, thiserror::Error)]
+        struct StoreFailed;
+    }

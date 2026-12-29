@@ -1,0 +1,21 @@
+id: pretty-assertions
+language: rust
+severity: error
+message: Compare with the macros of `pretty_assertions`, which print a diff.
+note: |
+  Add `use pretty_assertions::assert_eq;` (or `assert_ne`) to the test module,
+  and `pretty_assertions.workspace = true` to `[dev-dependencies]`.
+rule:
+  kind: macro_invocation
+  any:
+    - has: { field: macro, regex: '^(::)?(std|core)::assert_(eq|ne)$' }
+    - has: { field: macro, regex: '^assert_eq$' }
+      not:
+        inside:
+          stopBy: { kind: mod_item }
+          has: { kind: use_declaration, regex: '^use pretty_assertions::.*\bassert_eq\b' }
+    - has: { field: macro, regex: '^assert_ne$' }
+      not:
+        inside:
+          stopBy: { kind: mod_item }
+          has: { kind: use_declaration, regex: '^use pretty_assertions::.*\bassert_ne\b' }

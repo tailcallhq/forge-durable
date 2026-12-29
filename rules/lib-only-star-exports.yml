@@ -1,0 +1,66 @@
+id: lib-only-star-exports
+language: Rust
+severity: error
+files:
+  - crates/durable/src/lib.rs
+message: This lib.rs may only declare modules and re-export them with a star.
+note: |
+  Allowed are `mod x;` and, for a module declared here, `pub use x::*;`, with
+  comments and attributes. Move everything else into a module. To keep the items
+  of a module private to the crate, declare it and do not re-export it.
+rule:
+  all:
+    # Every item at the top level of the file. Comments and attributes are not
+    # in this list, so they are allowed.
+    - inside:
+        kind: source_file
+    - any:
+        - kind: associated_type
+        - kind: const_item
+        - kind: empty_statement
+        - kind: enum_item
+        - kind: expression_statement
+        - kind: extern_crate_declaration
+        - kind: foreign_mod_item
+        - kind: function_item
+        - kind: function_signature_item
+        - kind: impl_item
+        - kind: let_declaration
+        - kind: macro_definition
+        - kind: macro_invocation
+        - kind: mod_item
+        - kind: static_item
+        - kind: struct_item
+        - kind: trait_item
+        - kind: type_item
+        - kind: union_item
+        - kind: use_declaration
+    # Except `mod x;`, but not `mod x { ... }`. The rule private-modules reports
+    # a `pub mod x;`.
+    - not:
+        kind: mod_item
+        not:
+          has:
+            field: body
+            kind: declaration_list
+    # Except also `pub use x::*;` where this file has `mod x;`.
+    - not:
+        kind: use_declaration
+        all:
+          - has:
+              kind: visibility_modifier
+              regex: ^pub$
+          - has:
+              field: argument
+              kind: use_wildcard
+              has:
+                kind: identifier
+                pattern: $MODULE
+          - any:
+              - follows: &module
+                  kind: mod_item
+                  stopBy: end
+                  has:
+                    field: name
+                    pattern: $MODULE
+              - precedes: *module

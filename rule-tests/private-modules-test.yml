@@ -1,0 +1,43 @@
+id: private-modules
+valid:
+  - mod item;
+  - mod item { pub struct Item; }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub fn helper() {}
+    }
+  - |
+    mod item;
+    pub use item::*;
+  - pub use item;
+  - pub struct Item;
+  - |
+    // pub mod item;
+    const TEXT: &str = "pub mod item;";
+invalid:
+  - pub mod item;
+  - pub mod item {}
+  - pub mod item { pub struct Item; }
+  - pub(super) mod item;
+  - pub(self) mod item;
+  - pub(in crate::item) mod item;
+  - pub(crate) mod item;
+  - |
+    /// The item.
+    #[cfg(unix)]
+    #[path = "other.rs"]
+    pub mod item;
+  - |
+    mod outer {
+        pub mod inner;
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        pub mod helpers {}
+    }
+  - |
+    fn run() {
+        pub mod item {}
+    }

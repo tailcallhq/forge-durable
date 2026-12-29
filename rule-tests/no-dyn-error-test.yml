@@ -1,0 +1,35 @@
+id: no-dyn-error
+valid:
+  - type Items = Arc<dyn ItemRepository<Error = Error>>;
+  - type Items = Arc<dyn ItemRepository<Error = std::error::Error> + Send>;
+  - type Make = Box<dyn Fn() -> Error + Send>;
+  - type Make = Box<dyn Fn(Error) + Send>;
+  - type Log = Box<dyn ErrorLog + Send>;
+  - type Failed = Box<Error>;
+  - 'fn chain(error: &impl std::error::Error) {}'
+  - 'fn chain<E: std::error::Error + Send>(error: &E) {}'
+  - 'impl std::error::Error for Failed {}'
+  - |
+    // Box<dyn Error> in a comment
+    const TEXT: &str = "Box<dyn Error>";
+invalid:
+  - type BoxError = Box<dyn std::error::Error + Send + Sync>;
+  - type BoxError = Box<dyn Send + Sync + std::error::Error + 'static>;
+  - type BoxError = Box<dyn Error>;
+  - type BoxError = Box<dyn StdError + Send>;
+  - type BoxError = Box<dyn core::error::Error>;
+  - type BoxError = Box<dyn ::std::error::Error>;
+  - type BoxError = Box<dyn for<'a> Error + Send>;
+  - type BoxError = Box<dyn (Error) + Send>;
+  - type Shared = Arc<dyn Error + Send + Sync>;
+  - "fn chain(error: &dyn Error) {}"
+  - "fn chain<'a>(error: &'a mut (dyn Error + 'a)) {}"
+  - 'fn run() -> Result<(), Box<dyn Error>> { Ok(()) }'
+  - 'fn run(cause: impl Into<Box<dyn Error>>) {}'
+  - 'enum Error { Internal(#[source] Box<dyn std::error::Error>) }'
+  - 'impl Log for dyn Error {}'
+  - |
+    #[cfg(test)]
+    mod tests {
+        struct Fake { cause: Option<Box<dyn Error>> }
+    }

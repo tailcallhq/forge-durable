@@ -1,0 +1,260 @@
+id: short-comments
+valid:
+  # Exactly 3 lines of each kind
+  - |
+    //! 1
+    //! 2
+    //! 3
+    struct A;
+  - |
+    /// 1
+    /// 2
+    /// 3
+    struct A;
+  - |
+    // 1
+    // 2
+    // 3
+    struct A;
+  - |
+    /* 1
+     * 2
+     */
+    struct A;
+  - |
+    /** 1
+        2
+        3 */
+    struct A;
+  - |
+    /*! 1
+    2
+    */
+    struct A;
+  # Separate comments, with a blank line between them
+  - |
+    //! 1
+    //! 2
+    //! 3
+
+    // 1
+    // 2
+    // 3
+
+    /// 1
+    /// 2
+    /// 3
+    struct A;
+  - |
+    fn f() {
+        // 1
+        // 2
+
+        // 1
+        // 2
+    }
+  # Comments of different items
+  - |
+    enum A {
+        /// 1
+        /// 2
+        B,
+        /// 1
+        /// 2
+        C,
+    }
+  # Comments after code
+  - |
+    fn f() {
+        let a = 1; // 1
+        let b = 2; // 2
+        let c = 3; // 3
+        let d = 4; // 4
+    }
+  - |
+    struct A {
+        a: u8, // 1
+        b: u8, // 2
+        c: u8, // 3
+        d: u8, // 4
+    }
+  - |
+    fn f() {
+        let a = 1; // Not part of the comment below
+        // 1
+        // 2
+        // 3
+    }
+  # Not comments
+  - |
+    const TEXT: &str = "
+    // 1
+    // 2
+    // 3
+    // 4
+    ";
+invalid:
+  # 4 lines of each kind
+  - |
+    //! 1
+    //! 2
+    //! 3
+    //! 4
+    struct A;
+  - |
+    /// 1
+    /// 2
+    /// 3
+    /// 4
+    struct A;
+  - |
+    // 1
+    // 2
+    // 3
+    // 4
+    struct A;
+  - |
+    /* 1
+     * 2
+     * 3
+     */
+    struct A;
+  - |
+    /** 1
+        2
+        3
+        4 */
+    struct A;
+  - |
+    /*! 1
+    2
+
+    */
+    struct A;
+  - |
+    /* 1 */
+    /* 2 */
+    /* 3 */
+    /* 4 */
+    struct A;
+  # Empty lines and code examples count
+  - |
+    /// 1
+    ///
+    /// 3
+    ///
+    struct A;
+  - |
+    /// ```
+    /// 2
+    /// 3
+    /// ```
+    struct A;
+  # Mixed kinds without a blank line
+  - |
+    // 1
+    // 2
+    /// 3
+    /// 4
+    struct A;
+  - |
+    //! 1
+    //! 2
+    // 3
+    // 4
+    struct A;
+  # A doc comment that a blank line splits
+  - |
+    /// 1
+    /// 2
+
+    /// 3
+    /// 4
+    struct A;
+  - |
+    //! 1
+    //! 2
+
+    //! 3
+    //! 4
+    struct A;
+  # Longer than 4 lines: reported once
+  - |
+    // 1
+    // 2
+    // 3
+    // 4
+    // 5
+    // 6
+    // 7
+    // 8
+  # Indented
+  - |
+    fn f() {
+        // 1
+        // 2
+        // 3
+        // 4
+        g();
+    }
+  - |
+    impl A {
+        /// 1
+        /// 2
+        /// 3
+        /// 4
+        fn f() {}
+    }
+  - |
+    enum A {
+        B,
+        /// 1
+        /// 2
+        /// 3
+        /// 4
+        C,
+    }
+  - |
+    fn f() {
+        match a {
+            // 1
+            // 2
+            // 3
+            // 4
+            B => {}
+        }
+    }
+  - |
+    json!({
+        // 1
+        // 2
+        // 3
+        // 4
+        "a": 1
+    });
+  # Between attributes, and at the end of a block
+  - |
+    #[derive(Debug)]
+    // 1
+    // 2
+    // 3
+    // 4
+    #[allow(dead_code)]
+    struct A;
+  - |
+    fn f() {
+        g()
+        // 1
+        // 2
+        // 3
+        // 4
+    }
+  # After a comment that follows code
+  - |
+    fn f() {
+        let a = 1; // Not part of it
+        // 1
+        // 2
+        // 3
+        // 4
+    }
