@@ -17,7 +17,7 @@ pub trait Program: Send + Sync + 'static {
     type Command: Serialize + DeserializeOwned + Send + 'static;
 
     /// Separates the instances and tasks of this program from those of others in the
-    /// same driver. Changing it abandons what the program has stored.
+    /// same storage. Changing it abandons what the program has stored.
     fn id(&self) -> ProgramId;
 
     /// `(event, state) -> (command, state)`. May run more than once for one event,

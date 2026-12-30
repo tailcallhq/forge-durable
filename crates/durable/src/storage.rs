@@ -9,7 +9,7 @@ use crate::{Instance, ProgramId};
 /// Where instances and their tasks are stored, apart for each [`ProgramId`]. States
 /// and commands are JSON text, which it returns as it was, and all times are durations
 /// on its own clock.
-pub trait Driver: Clone + Send + Sync + 'static {
+pub trait Storage: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Returns `None` for an instance that has had no event yet.

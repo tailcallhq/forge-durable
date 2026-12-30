@@ -1,5 +1,5 @@
 //! What is special about the file. The contract tests in `durable-postgres` cover what
-//! every driver must do.
+//! every storage must do.
 
 use std::fs;
 use std::sync::mpsc;
@@ -7,7 +7,7 @@ use std::thread::{sleep, spawn};
 use std::time::Duration;
 
 use durable::{
-    Cause, Commit, Driver, Instance, InstanceId, NewTask, OrgId, Outcome, Owner, ProgramId, UserId,
+    Cause, Commit, Instance, InstanceId, NewTask, OrgId, Outcome, Owner, ProgramId, Storage, UserId,
 };
 use durable_json::{Error, JsonFile};
 use pretty_assertions::assert_eq;

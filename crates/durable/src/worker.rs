@@ -9,8 +9,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Context, Driver, Engine, Error, Failure, Handler, Lease,
-    Program, Task,
+    AttemptUse, Cause, ClaimedTask, Context, Engine, Error, Failure, Handler, Lease, Program,
+    Storage, Task,
 };
 
 /// Every setting of a [`Worker`], without defaults: the binary fills them in from its
@@ -55,13 +55,13 @@ pub struct WorkerOptions {
 
 /// Runs the queued commands of a program and applies the events that come out. Run as
 /// many as you like, in any process.
-pub struct Worker<P, D, H> {
-    engine: Engine<P, D>,
+pub struct Worker<P, S, H> {
+    engine: Engine<P, S>,
     handler: Arc<H>,
     options: WorkerOptions,
 }
 
-impl<P, D: Clone, H> Clone for Worker<P, D, H> {
+impl<P, S: Clone, H> Clone for Worker<P, S, H> {
     fn clone(&self) -> Self {
         Self {
             engine: self.engine.clone(),
@@ -71,9 +71,9 @@ impl<P, D: Clone, H> Clone for Worker<P, D, H> {
     }
 }
 
-impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
+impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     /// The handler can keep a clone of the engine, to send events while it runs.
-    pub fn new(engine: Engine<P, D>, handler: H, options: WorkerOptions) -> Self {
+    pub fn new(engine: Engine<P, S>, handler: H, options: WorkerOptions) -> Self {
         Self {
             engine,
             handler: Arc::new(handler),
@@ -128,8 +128,8 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         };
         let program = self.engine.program().id();
         let lease_end = Instant::now() + self.options.lease;
-        let driver = self.engine.driver();
-        let claim = driver.claim(&program, limit, max_leftovers, self.options.lease);
+        let storage = self.engine.storage();
+        let claim = storage.claim(&program, limit, max_leftovers, self.options.lease);
         match claim.await {
             Ok(tasks) => {
                 if is_paced && tasks.iter().any(|task| task.leftover) {
@@ -150,7 +150,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         }
     }
 
-    async fn process(&self, task: &ClaimedTask, lease_end: Instant) -> Result<(), Error<D::Error>> {
+    async fn process(&self, task: &ClaimedTask, lease_end: Instant) -> Result<(), Error<S::Error>> {
         let command = match serde_json::from_str(&task.command) {
             Ok(command) => command,
             // Probably queued by a newer release. This worker will not learn to read
@@ -207,7 +207,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         task: &ClaimedTask,
         handled: impl Future<Output = Result<(), H::Error>>,
         mut events: UnboundedReceiver<P::Event>,
-    ) -> Result<(Result<(), H::Error>, Vec<P::Event>), Error<D::Error>> {
+    ) -> Result<(Result<(), H::Error>, Vec<P::Event>), Error<S::Error>> {
         let max_batch = self.options.max_event_batch.get();
         let mut handled = pin!(handled);
         let result = loop {
@@ -241,15 +241,15 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
     }
 
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
-    /// it may be, because the driver has not answered for too long.
+    /// it may be, because the storage has not answered for too long.
     async fn hold(&self, lease: Lease, mut lease_end: Instant) {
         // One more, so that the last renewal comes before the end of the lease.
         let parts = self.options.lease_renewals.saturating_add(1);
         loop {
             sleep(self.options.lease / parts.get()).await;
             let renewed_at = Instant::now();
-            let driver = self.engine.driver();
-            let renewal = driver.reschedule(lease, self.options.lease, AttemptUse::Continues);
+            let storage = self.engine.storage();
+            let renewal = storage.reschedule(lease, self.options.lease, AttemptUse::Continues);
             match timeout_at(lease_end, renewal).await {
                 Ok(Ok(true)) => lease_end = renewed_at + self.options.lease,
                 Ok(Ok(false)) | Err(_) => return,
@@ -263,7 +263,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
 
     /// Applies the events and removes the task. Repeating is safe, as a stored result
     /// ends the lease.
-    async fn finish(&self, task: &ClaimedTask, events: &[P::Event]) -> Result<(), Error<D::Error>> {
+    async fn finish(&self, task: &ClaimedTask, events: &[P::Event]) -> Result<(), Error<S::Error>> {
         self.store(task, events, Cause::Task(task.lease())).await
     }
 
@@ -274,12 +274,12 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         task: &ClaimedTask,
         events: &[P::Event],
         cause: Cause,
-    ) -> Result<(), Error<D::Error>> {
+    ) -> Result<(), Error<S::Error>> {
         let deadline = Instant::now() + self.options.store_timeout;
         loop {
             let result = if events.is_empty() {
-                let finished = self.engine.driver().finish(task.lease());
-                finished.await.map(|_| ()).map_err(Error::Driver)
+                let finished = self.engine.storage().finish(task.lease());
+                finished.await.map(|_| ()).map_err(Error::Storage)
             } else {
                 let applied = self.engine.apply(&task.instance, events, cause);
                 applied.await.map(|_| ())
@@ -299,10 +299,10 @@ impl<P: Program, D: Driver, H: Handler<P>> Worker<P, D, H> {
         task: &ClaimedTask,
         delay: Duration,
         attempt: AttemptUse,
-    ) -> Result<(), Error<D::Error>> {
-        let driver = self.engine.driver();
-        let rescheduled = driver.reschedule(task.lease(), delay, attempt);
-        rescheduled.await.map_err(Error::Driver)?;
+    ) -> Result<(), Error<S::Error>> {
+        let storage = self.engine.storage();
+        let rescheduled = storage.reschedule(task.lease(), delay, attempt);
+        rescheduled.await.map_err(Error::Storage)?;
         Ok(())
     }
 

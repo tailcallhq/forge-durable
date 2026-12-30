@@ -45,9 +45,9 @@ A change survives a crash: it writes a new file and then swaps the two. Several 
 
 Every change rewrites the whole file, so it gets slower as the file grows. Use Postgres for a service.
 
-## Use another driver
+## Use another storage
 
-Implement `durable::Driver`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every driver. `durable::Memory` is one for tests, and follows Tokio's paused clock.
+Implement `durable::Storage`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's paused clock.
 
 ## Develop
 
