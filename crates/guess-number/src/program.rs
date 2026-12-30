@@ -25,7 +25,7 @@ pub enum Game {
     Over,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     Started,
     Said,

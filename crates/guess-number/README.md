@@ -10,17 +10,17 @@ Leave it at any question with Ctrl-C or `kill -9`, and run it again. After about
 
 ## Two processes
 
-The same game, with the worker in a process of its own. Start both in the same directory, each in its own terminal, in any order:
+The same game as a service, with the worker in a process of its own. Start each in its own terminal, in any order:
 
 ```bash
-cargo run -p guess-number --bin guess-number-service
-cargo run -p guess-number --bin guess-number-worker
+cargo run -p guess-number --bin guess-number-worker 127.0.0.1:4000 guess-number=http://127.0.0.1:4001/callbacks
+cargo run -p guess-number --bin guess-number-service 127.0.0.1:4001 http://127.0.0.1:4000
 ```
 
-You play in the terminal of the service. The worker does not know the game. It finds the address of the service in `guess-number.json`, and calls it over HTTP for each command.
+You play in the terminal of the service. It has the rules and the handler, but no store. The worker stores the game in `guess-number.json`, and does not know it: its arguments list the programs and their URLs, and it asks the service what each event leads to.
 
-- **Kill the service** at a question and start it again: it asks the same question. It listens on another port now, and the worker finds it.
-- **Kill the worker** at a question and answer it: the service stores the answer, and the game goes on when a worker is back.
+- **Kill the service** at a question and start it again: it asks the same question.
+- **Kill the worker** at a question and start it again: the service asks the same question again.
 
 With Postgres in place of the file, you need no worker of your own: use [`durable-worker`](../durable-worker/README.md).
 

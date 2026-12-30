@@ -4,7 +4,7 @@ use reqwest::{Client, Url};
 
 use crate::Error;
 
-/// How a worker proves to a service who it is.
+/// How a worker and a service prove to each other who they are.
 #[derive(Debug, Clone)]
 pub enum Identity {
     /// It does not. Only for development: see [`crate::Access::Anyone`].

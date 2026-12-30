@@ -9,7 +9,7 @@ use crate::{Instance, ProgramId};
 /// Where instances and their tasks are stored, apart for each [`ProgramId`]. States
 /// and commands are JSON text, which it returns as it was, and all times are durations
 /// on its own clock.
-pub trait Driver: Clone + Send + Sync + 'static {
+pub trait Storage: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Returns `None` for an instance that has had no event yet.
@@ -27,20 +27,12 @@ pub trait Driver: Clone + Send + Sync + 'static {
         commit: Commit,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
 
-    /// Stores where the tasks of the program are delivered, instead of any earlier
-    /// address.
-    fn register(
-        &self,
-        program: &ProgramId,
-        address: &str,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
-
-    /// Leases up to `limit` due tasks of this program, or with `None` of every
-    /// [registered](Self::register) one: longest due first, but up to `max_leftovers`
-    /// [leftovers](ClaimedTask::leftover) before all others. Counts an attempt for each.
+    /// Leases up to `limit` tasks that are due, longest due first, and counts an attempt
+    /// for each. No one else gets them before the lease ends. Leftovers come before all
+    /// others, but no more than `max_leftovers`: see [`ClaimedTask::leftover`].
     fn claim(
         &self,
-        program: Option<&ProgramId>,
+        program: &ProgramId,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
@@ -110,9 +102,6 @@ pub struct NewTask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedTask {
     pub id: Uuid,
-    pub program: ProgramId,
-    /// Of the program, if it is [registered](Driver::register).
-    pub address: Option<String>,
     pub instance: Instance,
     pub command: String,
     /// Which attempt this is, starting at 1.

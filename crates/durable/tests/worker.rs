@@ -9,32 +9,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, ClaimedTask, Cmd, Commit, Context, Delivery, Destination, Driver, Engine, Failure,
-    Handler, Instance, InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId,
-    Runner, RunnerOptions, Snapshot, Task, UserId, Worker, WorkerOptions,
+    Attempt, AttemptUse, ClaimedTask, Cmd, Commit, Context, Engine, Failure, Handler, Instance,
+    InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Runner, Snapshot,
+    Storage, Task, UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
-const WORKER: WorkerOptions = WorkerOptions {
+const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(2).unwrap(),
     lease: Duration::from_secs(30),
+    lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_secs(1),
     takeover_interval: Duration::ZERO,
     takeover_jitter: Duration::ZERO,
-    refused_delay: Duration::from_secs(5),
-};
-
-const RUNNER: RunnerOptions = RunnerOptions {
-    lease: Duration::from_secs(30),
-    lease_renewals: NonZeroU32::new(2).unwrap(),
     max_attempts: NonZeroU32::new(4).unwrap(),
     min_backoff: Duration::from_secs(10),
     backoff_factor: NonZeroU32::new(2).unwrap(),
     max_backoff: Duration::from_secs(25),
-    unreadable_delay: Duration::from_secs(40),
+    refused_delay: Duration::from_secs(40),
     max_event_batch: NonZeroUsize::new(100).unwrap(),
     store_timeout: Duration::from_secs(30),
     store_retry_interval: Duration::from_secs(1),
@@ -147,7 +142,7 @@ impl Unreliable {
     }
 }
 
-impl Driver for Unreliable {
+impl Storage for Unreliable {
     type Error = io::Error;
 
     async fn load(&self, program: &ProgramId, instance: &Instance) -> io::Result<Option<Snapshot>> {
@@ -158,14 +153,9 @@ impl Driver for Unreliable {
         Ok(self.up()?.commit(program, commit).await.unwrap())
     }
 
-    async fn register(&self, program: &ProgramId, address: &str) -> io::Result<()> {
-        self.up()?.register(program, address).await.unwrap();
-        Ok(())
-    }
-
     async fn claim(
         &self,
-        program: Option<&ProgramId>,
+        program: &ProgramId,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
@@ -205,7 +195,7 @@ impl Setup {
 
     /// A worker that runs until the shutdown completes.
     fn worker(&self, shutdown: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
-        self.worker_with(WORKER, shutdown)
+        self.worker_with(OPTIONS, shutdown)
     }
 
     fn worker_with(
@@ -213,25 +203,11 @@ impl Setup {
         options: WorkerOptions,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> JoinHandle<()> {
-        self.spawn(options, RUNNER, shutdown)
-    }
-
-    fn runner_with(&self, options: RunnerOptions) -> JoinHandle<()> {
-        self.spawn(WORKER, options, pending())
-    }
-
-    fn spawn(
-        &self,
-        options: WorkerOptions,
-        runner: RunnerOptions,
-        shutdown: impl Future<Output = ()> + Send + 'static,
-    ) -> JoinHandle<()> {
         let actor = Actor {
             start: self.start,
             attempts: self.attempts.clone(),
         };
-        let runner = Runner::new(self.engine.clone(), actor, runner);
-        let worker = Worker::new(self.engine.driver().clone(), runner, options);
+        let worker = Worker::new(self.engine.clone(), actor, options);
         tokio::spawn(async move { worker.run(shutdown).await })
     }
 
@@ -241,7 +217,7 @@ impl Setup {
     }
 
     fn set_down(&self, down: bool) {
-        self.engine.driver().down.store(down, Ordering::Relaxed);
+        self.engine.storage().down.store(down, Ordering::Relaxed);
     }
 
     async fn assert_state(&self, expected: &[&str]) {
@@ -257,7 +233,7 @@ impl Setup {
     async fn assert_no_tasks_left(&self) {
         sleep(Duration::from_secs(1_000)).await;
         let id = Recorder.id();
-        let tasks = self.engine.driver().claim(Some(&id), 1, 1, WORKER.lease);
+        let tasks = self.engine.storage().claim(&id, 1, 1, OPTIONS.lease);
         assert_eq!(tasks.await.unwrap(), Vec::new());
     }
 }
@@ -383,7 +359,7 @@ async fn crash_with_four_tasks(setup: &Setup) {
 const PACED: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(10).unwrap(),
     takeover_interval: Duration::from_secs(7),
-    ..WORKER
+    ..OPTIONS
 };
 
 #[tokio::test(start_paused = true)]
@@ -536,8 +512,8 @@ async fn a_command_can_dispatch_several_events() {
 
     // One commit each for the start, for `next`, and for all events of `steps`, which
     // returns without waiting after them.
-    let driver = setup.engine.driver();
-    let snapshot = driver.load(&Recorder.id(), &instance()).await.unwrap();
+    let storage = setup.engine.storage();
+    let snapshot = storage.load(&Recorder.id(), &instance()).await.unwrap();
     assert_eq!(snapshot.unwrap().version, 3);
 }
 
@@ -669,12 +645,12 @@ async fn stops_a_command_when_its_lease_may_be_lost() {
 async fn the_backoff_grows_by_the_configured_factor() {
     let setup = Setup::new();
     setup.start(run("fail")).await;
-    let options = RunnerOptions {
+    let options = WorkerOptions {
         backoff_factor: NonZeroU32::new(3).unwrap(),
         max_backoff: Duration::from_secs(1_000),
-        ..RUNNER
+        ..OPTIONS
     };
-    setup.runner_with(options);
+    setup.worker_with(options, pending());
 
     // Waits 10 s, then 30 s, then 90 s.
     setup.assert_no_tasks_left().await;
@@ -690,11 +666,11 @@ async fn more_renewals_survive_a_longer_outage() {
     ] {
         let setup = Setup::new();
         setup.start(run("slow")).await;
-        let options = RunnerOptions {
+        let options = WorkerOptions {
             lease_renewals: NonZeroU32::new(renewals).unwrap(),
-            ..RUNNER
+            ..OPTIONS
         };
-        setup.runner_with(options);
+        setup.worker_with(options, pending());
         sleep(Duration::from_millis(8_500)).await;
         setup.set_down(true);
         seconds(28).await;
@@ -710,16 +686,16 @@ async fn applies_no_more_events_in_one_commit_than_allowed() {
     for (max, commits) in [(1, 5), (2, 4), (3, 3)] {
         let setup = Setup::new();
         setup.start(run("burst")).await;
-        let options = RunnerOptions {
+        let options = WorkerOptions {
             max_event_batch: NonZeroUsize::new(max).unwrap(),
-            ..RUNNER
+            ..OPTIONS
         };
-        setup.runner_with(options);
+        setup.worker_with(options, pending());
 
         // One commit each for the start and the end, and the rest for the burst.
         setup.assert_no_tasks_left().await;
-        let driver = setup.engine.driver();
-        let snapshot = driver.load(&Recorder.id(), &instance()).await.unwrap();
+        let storage = setup.engine.storage();
+        let snapshot = storage.load(&Recorder.id(), &instance()).await.unwrap();
         assert_eq!(snapshot.unwrap().version, commits);
     }
 }
@@ -728,12 +704,12 @@ async fn applies_no_more_events_in_one_commit_than_allowed() {
 async fn gives_up_on_a_result_after_the_store_timeout() {
     let setup = Setup::new();
     setup.start(run("slow")).await;
-    let options = RunnerOptions {
+    let options = WorkerOptions {
         store_timeout: Duration::from_secs(5),
         store_retry_interval: Duration::from_secs(2),
-        ..RUNNER
+        ..OPTIONS
     };
-    let worker = setup.spawn(WORKER, options, seconds(5));
+    let worker = setup.worker_with(options, seconds(5));
     seconds(95).await;
     setup.set_down(true);
 
@@ -764,99 +740,49 @@ impl Program for NewerRecorder {
 #[tokio::test(start_paused = true)]
 async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     let setup = Setup::new();
-    let newer = Engine::new(NewerRecorder, setup.engine.driver().clone());
+    let newer = Engine::new(NewerRecorder, setup.engine.storage().clone());
     newer.send(&instance(), ()).await.unwrap();
     let older = setup.worker(pending());
     seconds(200).await;
     older.abort();
     setup.assert_attempts(&[]);
 
-    seconds(RUNNER.unreadable_delay.as_secs()).await;
+    seconds(OPTIONS.refused_delay.as_secs()).await;
     let id = newer.program().id();
-    let claimed = newer.driver().claim(Some(&id), 1, 1, WORKER.lease);
+    let claimed = newer.storage().claim(&id, 1, 1, OPTIONS.lease);
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));
 }
 
-/// A destination in another process, which starts nothing.
-struct Remote {
-    deliveries: Arc<Mutex<Vec<String>>>,
-    start: Instant,
-    is_reachable: bool,
-}
+/// Answers each attempt with the next of these, and then says that it is done.
+struct Scripted(Mutex<Vec<Attempt>>);
 
-impl Destination for Remote {
-    type Error = io::Error;
-
-    fn program(&self) -> Option<ProgramId> {
-        None
-    }
-
-    async fn deliver(&self, task: ClaimedTask) -> Delivery<io::Error> {
-        let (program, attempt) = (task.program.as_str(), task.attempt);
-        let (address, seconds) = (task.address.unwrap(), self.start.elapsed().as_secs());
-        let delivery = format!("{program} {attempt} to {address} at {seconds}s");
-        self.deliveries.lock().unwrap().push(delivery);
-        let error = io::Error::other("no luck");
-        if self.is_reachable {
-            Delivery::Unknown(error)
-        } else {
-            Delivery::Refused(error)
-        }
+impl Runner<Recorder> for Scripted {
+    async fn run(&self, ctx: &Context<Event>, task: Task<String>) -> Attempt {
+        ctx.dispatch(Event::Done(format!("try {}", task.attempt)));
+        self.0.lock().unwrap().pop().unwrap_or(Attempt::Done)
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_worker_delivers_tasks_of_programs_that_it_does_not_know() {
-    // A refused task does not use up its attempt. After an unknown outcome the lease has
-    // to end, as the task may be running.
-    for (is_reachable, expected) in [
-        (false, ["recorder 1 to a at 1s", "recorder 1 to b at 6s"]),
-        (true, ["recorder 1 to a at 1s", "recorder 2 to b at 31s"]),
+async fn only_a_refused_attempt_does_not_count() {
+    for (first, second_attempt, starts_at) in [
+        (Attempt::Refused("down".into()), 1, OPTIONS.refused_delay),
+        (Attempt::Failed("no luck".into()), 2, OPTIONS.min_backoff),
+        (Attempt::Lost("gone".into()), 2, OPTIONS.lease),
     ] {
         let setup = Setup::new();
-        let deliveries = Arc::default();
-        let remote = Remote {
-            deliveries: Arc::clone(&deliveries),
-            start: setup.start,
-            is_reachable,
-        };
-        let worker = Worker::new(setup.engine.driver().clone(), remote, WORKER);
+        setup.start(run("a")).await;
+        let runner = Scripted(Mutex::new(vec![first]));
+        let worker = Worker::new(setup.engine.clone(), runner, OPTIONS);
         tokio::spawn(async move { worker.run(pending()).await });
 
-        // Nobody knows yet where to deliver it.
-        setup.start(run("a")).await;
-        sleep(Duration::from_millis(500)).await;
-        assert_eq!(*deliveries.lock().unwrap(), Vec::<String>::new());
-
-        // While the worker runs, the program appears and then moves.
-        setup.engine.register("a").await.unwrap();
-        seconds(2).await;
-        setup.engine.register("b").await.unwrap();
-        seconds(30).await;
-        assert_eq!(deliveries.lock().unwrap()[..2], expected);
+        sleep(starts_at - Duration::from_secs(1)).await;
+        setup.assert_state(&["try 1 done"]).await;
+        seconds(3).await;
+        let second = format!("try {second_attempt} done");
+        setup.assert_state(&["try 1 done", &second]).await;
+        setup.assert_no_tasks_left().await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn does_not_start_a_task_that_arrives_after_its_lease() {
-    let setup = Setup::new();
-    setup.start(run("a")).await;
-    let driver = setup.engine.driver();
-    let id = Recorder.id();
-    let late = driver.claim(Some(&id), 1, 1, Duration::ZERO).await.unwrap();
-    let current = driver.claim(Some(&id), 1, 1, WORKER.lease).await.unwrap();
-
-    let actor = Actor {
-        start: setup.start,
-        attempts: setup.attempts.clone(),
-    };
-    let runner = Runner::new(setup.engine.clone(), actor, RUNNER);
-    for task in [late, current].concat() {
-        let delivery = runner.deliver(task).await;
-        assert!(matches!(delivery, Delivery::Handled), "{delivery:?}");
-    }
-    setup.assert_attempts(&["a at 0s"]);
-    setup.assert_state(&["a done"]).await;
 }

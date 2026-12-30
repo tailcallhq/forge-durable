@@ -1,38 +1,56 @@
-//! A worker for every program in the file. It does not know the game: it only calls
-//! the services that are registered there. See ../../README.md.
+//! A worker for the programs in its arguments. It does not know the game, and only it
+//! uses the store. See ../../README.md.
 
 use std::future::pending;
-use std::num::NonZeroUsize;
+use std::io::stderr;
 use std::time::Duration;
 
-use durable::{Worker, WorkerOptions};
-use durable_http::{Error, Http, HttpOptions, Identity};
+use axum::Router;
+use durable::{Engine, ProgramId, Worker, WorkerOptions};
+use durable_http::{Access, Identity, Remote, RemoteOptions, events, events_path};
 use durable_json::JsonFile;
-use guess_number::{FILE, LOCK_RETRY};
+use guess_number::{Error, FILE, LOCK_RETRY, OPTIONS};
+use reqwest::Url;
+use tokio::net::TcpListener;
+
+const USAGE: &str =
+    "guess-number-worker <address to listen on> <program>=<URL of its callbacks>...";
 
 const WORKER: WorkerOptions = WorkerOptions {
-    concurrency: NonZeroUsize::new(10).unwrap(),
-    lease: Duration::from_secs(1),
-    poll_interval: Duration::from_millis(100),
-    takeover_interval: Duration::ZERO,
-    takeover_jitter: Duration::ZERO,
+    // How soon it notices that a service is back.
     refused_delay: Duration::from_secs(1),
+    ..OPTIONS
 };
 
-const HTTP: HttpOptions = HttpOptions {
+const REMOTE: RemoteOptions = RemoteOptions {
     connect_timeout: Duration::from_secs(1),
-    // The player can take this long to answer. After that the question stays open, but
-    // the worker no longer waits for it.
-    timeout: Duration::from_secs(3600),
+    update_timeout: Duration::from_secs(5),
+    // The player can take this long to answer. Then the game asks again.
+    run_timeout: Duration::from_secs(3600),
 };
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    tracing_subscriber::fmt().init();
+    tracing_subscriber::fmt().with_writer(stderr).init();
+    let mut args = std::env::args().skip(1);
+    let address = args.next().ok_or(Error::Usage(USAGE))?;
 
     let store = JsonFile::new(FILE, LOCK_RETRY);
-    let services = Http::new(Identity::Anonymous, HTTP)?;
-    // It needs no shutdown: a command goes on in its service without the worker.
-    Worker::new(store, services, WORKER).run(pending()).await;
+    let mut app = Router::new();
+    for program in args {
+        let (id, url) = parse(&program).ok_or(Error::Usage(USAGE))?;
+        let remote = Remote::new(id.clone(), url, Identity::Anonymous, REMOTE)?;
+        let engine = Engine::new(remote.clone(), store.clone());
+        let events = events(engine.clone(), Access::Anyone);
+        app = app.nest(&events_path(&id), events);
+        let worker = Worker::new(engine, remote, WORKER);
+        tokio::spawn(async move { worker.run(pending()).await });
+    }
+    axum::serve(TcpListener::bind(address).await?, app).await?;
     Ok(())
+}
+
+fn parse(program: &str) -> Option<(ProgramId, Url)> {
+    let (id, url) = program.split_once('=')?;
+    Some((ProgramId::new(id.into())?, Url::parse(url).ok()?))
 }

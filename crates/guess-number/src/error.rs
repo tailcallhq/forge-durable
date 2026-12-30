@@ -1,10 +1,10 @@
-use std::io;
-
-/// Why the game could not run as a service.
+/// Why the game could not run in two processes.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("could not use the store")]
-    Store(#[from] durable::Error<durable_json::Error>),
-    #[error("could not serve")]
-    Serve(#[from] io::Error),
+    #[error("usage: {0}")]
+    Usage(&'static str),
+    #[error(transparent)]
+    Http(#[from] durable_http::Error),
+    #[error("could not listen")]
+    Listen(#[from] std::io::Error),
 }

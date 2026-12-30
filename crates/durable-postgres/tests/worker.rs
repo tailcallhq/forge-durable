@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use durable::{
     Cmd, Context, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId,
-    Runner, RunnerOptions, Task, UserId, Worker, WorkerOptions,
+    Task, UserId, Worker, WorkerOptions,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -19,23 +19,18 @@ const LIMITS: Limits = Limits {
     max_connections: 10,
 };
 
-const WORKER: WorkerOptions = WorkerOptions {
+const OPTIONS: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(4).unwrap(),
     lease: Duration::from_millis(500),
+    lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_millis(20),
     takeover_interval: Duration::from_millis(20),
     takeover_jitter: Duration::from_millis(10),
-    refused_delay: Duration::from_millis(50),
-};
-
-const RUNNER: RunnerOptions = RunnerOptions {
-    lease: Duration::from_millis(500),
-    lease_renewals: NonZeroU32::new(2).unwrap(),
     max_attempts: NonZeroU32::new(3).unwrap(),
     min_backoff: Duration::from_millis(10),
     backoff_factor: NonZeroU32::new(2).unwrap(),
     max_backoff: Duration::from_millis(50),
-    unreadable_delay: Duration::from_millis(50),
+    refused_delay: Duration::from_millis(50),
     max_event_batch: NonZeroUsize::new(100).unwrap(),
     store_timeout: Duration::from_millis(500),
     store_retry_interval: Duration::from_millis(20),
@@ -122,9 +117,7 @@ async fn engine(id: &ProgramId) -> Engine<Squares, Postgres> {
 async fn several_workers_apply_every_result_once() {
     let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
     for _ in 0..3 {
-        let engine = engine(&id).await;
-        let driver = engine.driver().clone();
-        let worker = Worker::new(driver, Runner::new(engine, Multiply, RUNNER), WORKER);
+        let worker = Worker::new(engine(&id).await, Multiply, OPTIONS);
         tokio::spawn(async move { worker.run(std::future::pending()).await });
     }
 
@@ -147,7 +140,7 @@ async fn several_workers_apply_every_result_once() {
             if sum.pending == 0 {
                 return sum;
             }
-            tokio::time::sleep(WORKER.poll_interval).await;
+            tokio::time::sleep(OPTIONS.poll_interval).await;
         }
     };
     let sum = tokio::time::timeout(Duration::from_secs(20), finished)

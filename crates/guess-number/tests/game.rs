@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
@@ -20,8 +21,8 @@ struct Player {
 }
 
 impl Player {
-    fn start(binary: &str, dir: &Path) -> Self {
-        let mut process = Command::new(binary)
+    fn start(command: &mut Command, dir: &Path) -> Self {
+        let mut process = command
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -46,27 +47,18 @@ impl Player {
     }
 }
 
-fn start_worker(dir: &Path) -> Child {
-    Command::new(WORKER)
-        .current_dir(dir)
-        .stdout(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
-}
-
 #[tokio::test]
 async fn a_killed_game_goes_on_where_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let question = "Dear Ada, please guess a number from 1 to 5:";
 
-    let mut player = Player::start(ONE_PROCESS, dir.path());
+    let mut player = Player::start(&mut Command::new(ONE_PROCESS), dir.path());
     assert_eq!(player.reads().await, "What is your name?");
     player.types("Ada").await;
     assert_eq!(player.reads().await, question);
     player.process.kill().await.unwrap();
 
-    let mut player = Player::start(ONE_PROCESS, dir.path());
+    let mut player = Player::start(&mut Command::new(ONE_PROCESS), dir.path());
     assert_eq!(player.reads().await, question);
     player.types("9").await;
     let result = player.reads().await;
@@ -77,22 +69,42 @@ async fn a_killed_game_goes_on_where_it_was() {
     assert!(ended.await.unwrap().unwrap().success());
 }
 
+/// An address that nothing listens on once this has returned.
+async fn free_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
 #[tokio::test]
 async fn a_game_in_two_processes_survives_the_loss_of_either() {
-    let dir = tempfile::tempdir().unwrap();
+    let (service_dir, worker_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (service, worker) = (free_address().await, free_address().await);
+    let start_worker = || {
+        Command::new(WORKER)
+            .args([&worker, &format!("guess-number=http://{service}/callbacks")])
+            .current_dir(worker_dir.path())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let start_service = || {
+        let mut command = Command::new(SERVICE);
+        command.args([&service, &format!("http://{worker}")]);
+        Player::start(&mut command, service_dir.path())
+    };
     let question = "Dear Ada, please guess a number from 1 to 5:";
 
-    let mut worker = start_worker(dir.path());
-    let mut player = Player::start(SERVICE, dir.path());
+    let mut player = start_service();
+    let mut worker_process = start_worker();
     assert_eq!(player.reads().await, "What is your name?");
-    worker.kill().await.unwrap();
+    worker_process.kill().await.unwrap();
+    let _worker_process = start_worker();
+    assert_eq!(player.reads().await, "What is your name?");
     player.types("Ada").await;
-
-    let _worker = start_worker(dir.path());
     assert_eq!(player.reads().await, question);
     player.process.kill().await.unwrap();
 
-    let mut player = Player::start(SERVICE, dir.path());
+    let mut player = start_service();
     assert_eq!(player.reads().await, question);
     player.types("9").await;
     let result = player.reads().await;
@@ -101,4 +113,9 @@ async fn a_game_in_two_processes_survives_the_loss_of_either() {
     player.types("n").await;
     let ended = timeout(Duration::from_secs(20), player.process.wait());
     assert!(ended.await.unwrap().unwrap().success());
+
+    // Only the worker has the store.
+    let files = std::fs::read_dir(service_dir.path()).unwrap();
+    assert_eq!(files.count(), 0);
+    assert!(worker_dir.path().join("guess-number.json").exists());
 }

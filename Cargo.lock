@@ -728,6 +728,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "durable",
+ "futures-util",
  "jsonwebtoken 11.1.0",
  "jwks_client_rs",
  "pretty_assertions",
@@ -786,6 +787,7 @@ dependencies = [
  "pretty_assertions",
  "reqwest",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-postgres",
@@ -1158,10 +1160,12 @@ dependencies = [
  "durable-json",
  "pretty_assertions",
  "rand 0.10.5",
+ "reqwest",
  "serde",
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 

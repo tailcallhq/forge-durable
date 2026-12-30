@@ -12,7 +12,7 @@ durable = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" 
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 
-# To run in a service, with a worker in another process:
+# For a program in a service, with the worker in another process:
 durable-http = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" }
 
 # Pick a store:
@@ -116,7 +116,7 @@ impl Handler<GuessNumber> for GameHandler {
 }
 ```
 
-The engine stores the game, here in a JSON file. The worker takes the commands from there to the runner, which runs them, until the player wants to exit:
+The engine stores the game, here in a JSON file, and the worker runs the commands until the player wants to exit:
 
 ```rust
 #[tokio::main]
@@ -124,13 +124,11 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let store = JsonFile::new(FILE, LOCK_RETRY);
-    let engine = Engine::new(GuessNumber, store.clone());
+    let engine = Engine::new(GuessNumber, JsonFile::new(FILE, LOCK_RETRY));
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
-    let runner = Runner::new(engine, GameHandler::new(exit.clone()), RUNNER);
-    let worker = Worker::new(store, runner, WORKER);
+    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
     worker.run(exit.notified()).await;
     Ok(())
 }
@@ -140,9 +138,9 @@ A command can run more than once, for example after a crash, so make its side ef
 
 ## One worker for every program
 
-Here the worker runs in the same process as the game. For services, deploy the binary [`durable-worker`](crates/durable-worker/README.md) once. It contains no program: it calls the service of each one over HTTP, so programs can change and new ones can appear without another deploy of the worker. The [guide](docs/guide.md#run-one-worker-for-every-program) shows how.
+Here the worker runs in the same process as the game. For services, deploy the binary [`durable-worker`](crates/durable-worker/README.md). It contains no program: it reads a list of programs and the URLs of their callbacks when it starts. Only the worker uses the database. The [guide](docs/guide.md#run-programs-in-other-services) shows how.
 
-To try it without a database, play the same game with [a worker in another process](crates/guess-number/README.md#two-processes).
+To try it without a database, play the same game with [the worker in another process](crates/guess-number/README.md#two-processes).
 
 ## Stores
 

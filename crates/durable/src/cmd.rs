@@ -46,7 +46,7 @@ impl<C> Cmd<C> {
         self
     }
 
-    /// Overrides [`crate::RunnerOptions::max_attempts`]. With 1, the command never
+    /// Overrides [`crate::WorkerOptions::max_attempts`]. With 1, the command never
     /// starts twice: use it for work that is not safe to repeat.
     pub fn max_attempts(mut self, max: NonZeroU32) -> Self {
         for call in &mut self.calls {
