@@ -6,7 +6,7 @@ use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    Cause, Commit, Driver, Instance, InstanceId, OrgId, Outcome, Owner, ProgramId, UserId,
+    Cause, Commit, Instance, InstanceId, OrgId, Outcome, Owner, ProgramId, Storage, UserId,
 };
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;

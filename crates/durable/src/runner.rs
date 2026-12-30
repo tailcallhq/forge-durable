@@ -8,8 +8,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Context, Delivery, Destination, Driver, Engine, Error, Failure,
-    Handler, Lease, Program, ProgramId, Task,
+    AttemptUse, Cause, ClaimedTask, Context, Delivery, Destination, Engine, Error, Failure,
+    Handler, Lease, Program, ProgramId, Storage, Task,
 };
 
 /// Every setting of a [`Runner`], without defaults: the binary fills them in from its
@@ -43,13 +43,13 @@ pub struct RunnerOptions {
 
 /// Runs the commands of one program and applies the events that come out. A
 /// [`crate::Worker`] brings it the tasks, from this process or from another one.
-pub struct Runner<P, D, H> {
-    engine: Engine<P, D>,
+pub struct Runner<P, S, H> {
+    engine: Engine<P, S>,
     handler: Arc<H>,
     options: RunnerOptions,
 }
 
-impl<P, D: Clone, H> Clone for Runner<P, D, H> {
+impl<P, S: Clone, H> Clone for Runner<P, S, H> {
     fn clone(&self) -> Self {
         Self {
             engine: self.engine.clone(),
@@ -59,8 +59,8 @@ impl<P, D: Clone, H> Clone for Runner<P, D, H> {
     }
 }
 
-impl<P: Program, D: Driver, H: Handler<P>> Destination for Runner<P, D, H> {
-    type Error = Error<D::Error>;
+impl<P: Program, S: Storage, H: Handler<P>> Destination for Runner<P, S, H> {
+    type Error = Error<S::Error>;
 
     fn program(&self) -> Option<ProgramId> {
         Some(self.engine.program().id())
@@ -78,9 +78,9 @@ impl<P: Program, D: Driver, H: Handler<P>> Destination for Runner<P, D, H> {
     }
 }
 
-impl<P: Program, D: Driver, H: Handler<P>> Runner<P, D, H> {
+impl<P: Program, S: Storage, H: Handler<P>> Runner<P, S, H> {
     /// The handler can keep a clone of the engine, to send events while it runs.
-    pub fn new(engine: Engine<P, D>, handler: H, options: RunnerOptions) -> Self {
+    pub fn new(engine: Engine<P, S>, handler: H, options: RunnerOptions) -> Self {
         Self {
             engine,
             handler: Arc::new(handler),
@@ -89,11 +89,11 @@ impl<P: Program, D: Driver, H: Handler<P>> Runner<P, D, H> {
     }
 
     /// Returns once the outcome is stored.
-    async fn run(&self, task: &ClaimedTask) -> Result<(), Error<D::Error>> {
+    async fn run(&self, task: &ClaimedTask) -> Result<(), Error<S::Error>> {
         // It can take a while until a task arrives here, so make sure that nobody else
         // has it by now.
         let lease_end = Instant::now() + self.options.lease;
-        if !self.renew(task.lease()).await.map_err(Error::Driver)? {
+        if !self.renew(task.lease()).await.map_err(Error::Storage)? {
             tracing::warn!(task = %task.id, "did not start a task whose lease was lost");
             return Ok(());
         }
@@ -154,7 +154,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Runner<P, D, H> {
         task: &ClaimedTask,
         handled: impl Future<Output = Result<(), H::Error>>,
         mut events: UnboundedReceiver<P::Event>,
-    ) -> Result<(Result<(), H::Error>, Vec<P::Event>), Error<D::Error>> {
+    ) -> Result<(Result<(), H::Error>, Vec<P::Event>), Error<S::Error>> {
         let max_batch = self.options.max_event_batch.get();
         let mut handled = pin!(handled);
         let result = loop {
@@ -188,7 +188,7 @@ impl<P: Program, D: Driver, H: Handler<P>> Runner<P, D, H> {
     }
 
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
-    /// it may be, because the driver has not answered for too long.
+    /// it may be, because the storage has not answered for too long.
     async fn hold(&self, lease: Lease, mut lease_end: Instant) {
         // One more, so that the last renewal comes before the end of the lease.
         let parts = self.options.lease_renewals.saturating_add(1);
@@ -206,15 +206,15 @@ impl<P: Program, D: Driver, H: Handler<P>> Runner<P, D, H> {
         }
     }
 
-    async fn renew(&self, lease: Lease) -> Result<bool, D::Error> {
-        let driver = self.engine.driver();
-        let renewal = driver.reschedule(lease, self.options.lease, AttemptUse::Continues);
+    async fn renew(&self, lease: Lease) -> Result<bool, S::Error> {
+        let storage = self.engine.storage();
+        let renewal = storage.reschedule(lease, self.options.lease, AttemptUse::Continues);
         renewal.await
     }
 
     /// Applies the events and removes the task. Repeating is safe, as a stored result
     /// ends the lease.
-    async fn finish(&self, task: &ClaimedTask, events: &[P::Event]) -> Result<(), Error<D::Error>> {
+    async fn finish(&self, task: &ClaimedTask, events: &[P::Event]) -> Result<(), Error<S::Error>> {
         self.store(task, events, Cause::Task(task.lease())).await
     }
 
@@ -225,12 +225,12 @@ impl<P: Program, D: Driver, H: Handler<P>> Runner<P, D, H> {
         task: &ClaimedTask,
         events: &[P::Event],
         cause: Cause,
-    ) -> Result<(), Error<D::Error>> {
+    ) -> Result<(), Error<S::Error>> {
         let deadline = Instant::now() + self.options.store_timeout;
         loop {
             let result = if events.is_empty() {
-                let finished = self.engine.driver().finish(task.lease());
-                finished.await.map(|_| ()).map_err(Error::Driver)
+                let finished = self.engine.storage().finish(task.lease());
+                finished.await.map(|_| ()).map_err(Error::Storage)
             } else {
                 let applied = self.engine.apply(&task.instance, events, cause);
                 applied.await.map(|_| ())
@@ -250,10 +250,10 @@ impl<P: Program, D: Driver, H: Handler<P>> Runner<P, D, H> {
         task: &ClaimedTask,
         delay: Duration,
         attempt: AttemptUse,
-    ) -> Result<(), Error<D::Error>> {
-        let driver = self.engine.driver();
-        let rescheduled = driver.reschedule(task.lease(), delay, attempt);
-        rescheduled.await.map_err(Error::Driver)?;
+    ) -> Result<(), Error<S::Error>> {
+        let storage = self.engine.storage();
+        let rescheduled = storage.reschedule(task.lease(), delay, attempt);
+        rescheduled.await.map_err(Error::Storage)?;
         Ok(())
     }
 

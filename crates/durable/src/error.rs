@@ -1,9 +1,9 @@
-/// `D` is the error of the [`crate::Driver`].
+/// `S` is the error of the [`crate::Storage`].
 #[derive(Debug, thiserror::Error)]
-pub enum Error<D: std::error::Error + 'static> {
+pub enum Error<S: std::error::Error + 'static> {
     /// After a failed commit the outcome can be unknown: see [`crate::Engine::send`].
-    #[error("the durable driver failed")]
-    Driver(#[source] D),
+    #[error("the durable storage failed")]
+    Storage(#[source] S),
     #[error("could not encode a state or command as JSON")]
     Encode(#[source] serde_json::Error),
     /// The program's types no longer fit what an earlier release stored.

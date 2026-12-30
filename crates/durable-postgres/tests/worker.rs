@@ -123,8 +123,8 @@ async fn several_workers_apply_every_result_once() {
     let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
     for _ in 0..3 {
         let engine = engine(&id).await;
-        let driver = engine.driver().clone();
-        let worker = Worker::new(driver, Runner::new(engine, Multiply, RUNNER), WORKER);
+        let storage = engine.storage().clone();
+        let worker = Worker::new(storage, Runner::new(engine, Multiply, RUNNER), WORKER);
         tokio::spawn(async move { worker.run(std::future::pending()).await });
     }
 

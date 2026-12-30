@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
-use crate::{AttemptUse, ClaimedTask, Driver, ProgramId};
+use crate::{AttemptUse, ClaimedTask, ProgramId, Storage};
 
 /// Every setting of a [`Worker`], without defaults: the binary fills them in from its
 /// config.
@@ -65,26 +65,26 @@ pub enum Delivery<E> {
 
 /// Claims the tasks that are due and delivers them. It knows no program, so it stays the
 /// same when programs change or new ones appear. Run as many as you like, in any process.
-pub struct Worker<D, T> {
-    driver: D,
+pub struct Worker<S, T> {
+    storage: S,
     destination: Arc<T>,
     options: WorkerOptions,
 }
 
-impl<D: Clone, T> Clone for Worker<D, T> {
+impl<S: Clone, T> Clone for Worker<S, T> {
     fn clone(&self) -> Self {
         Self {
-            driver: self.driver.clone(),
+            storage: self.storage.clone(),
             destination: self.destination.clone(),
             options: self.options,
         }
     }
 }
 
-impl<D: Driver, T: Destination> Worker<D, T> {
-    pub fn new(driver: D, destination: T, options: WorkerOptions) -> Self {
+impl<S: Storage, T: Destination> Worker<S, T> {
+    pub fn new(storage: S, destination: T, options: WorkerOptions) -> Self {
         Self {
-            driver,
+            storage,
             destination: Arc::new(destination),
             options,
         }
@@ -137,8 +137,8 @@ impl<D: Driver, T: Destination> Worker<D, T> {
             None => limit,
         };
         let program = self.destination.program();
-        let (driver, lease) = (&self.driver, self.options.lease);
-        let claim = driver.claim(program.as_ref(), limit, max_leftovers, lease);
+        let (storage, lease) = (&self.storage, self.options.lease);
+        let claim = storage.claim(program.as_ref(), limit, max_leftovers, lease);
         match claim.await {
             Ok(tasks) => {
                 if is_paced && tasks.iter().any(|task| task.leftover) {
@@ -161,7 +161,7 @@ impl<D: Driver, T: Destination> Worker<D, T> {
             Delivery::Refused(error) => {
                 tracing::warn!(task = %id, program, ?error, "a task was refused");
                 let delay = self.options.refused_delay;
-                let rescheduled = self.driver.reschedule(lease, delay, AttemptUse::Unused);
+                let rescheduled = self.storage.reschedule(lease, delay, AttemptUse::Unused);
                 if let Err(error) = rescheduled.await {
                     tracing::warn!(task = %id, program, ?error, "could not give a task back");
                 }

@@ -3,31 +3,31 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::{Cause, Cmd, Commit, Driver, Error, Instance, NewTask, Outcome, Program, Snapshot};
+use crate::{Cause, Cmd, Commit, Error, Instance, NewTask, Outcome, Program, Snapshot, Storage};
 
 /// Applies events to the instances of a program. Any number of processes can do so at
 /// once. It runs no commands: that is the job of a [`crate::Runner`].
-pub struct Engine<P, D> {
+pub struct Engine<P, S> {
     program: Arc<P>,
-    driver: D,
+    storage: S,
     queued: Arc<Notify>,
 }
 
-impl<P, D: Clone> Clone for Engine<P, D> {
+impl<P, S: Clone> Clone for Engine<P, S> {
     fn clone(&self) -> Self {
         Self {
             program: self.program.clone(),
-            driver: self.driver.clone(),
+            storage: self.storage.clone(),
             queued: self.queued.clone(),
         }
     }
 }
 
-impl<P: Program, D: Driver> Engine<P, D> {
-    pub fn new(program: P, driver: D) -> Self {
+impl<P: Program, S: Storage> Engine<P, S> {
+    pub fn new(program: P, storage: S) -> Self {
         Self {
             program: Arc::new(program),
-            driver,
+            storage,
             queued: Arc::new(Notify::new()),
         }
     }
@@ -36,8 +36,8 @@ impl<P: Program, D: Driver> Engine<P, D> {
         &self.program
     }
 
-    pub fn driver(&self) -> &D {
-        &self.driver
+    pub fn storage(&self) -> &S {
+        &self.storage
     }
 
     /// Tells the workers on clones of this engine about new tasks, so that they need
@@ -49,14 +49,14 @@ impl<P: Program, D: Driver> Engine<P, D> {
     /// Stores the address of the service with the [`crate::Runner`] of this program, so
     /// that a worker in another process can deliver its tasks. Do this whenever the
     /// service starts. The [`crate::Destination`] of the worker decides what an address is.
-    pub async fn register(&self, address: &str) -> Result<(), Error<D::Error>> {
+    pub async fn register(&self, address: &str) -> Result<(), Error<S::Error>> {
         let program = self.program.id();
-        let registered = self.driver.register(&program, address);
-        registered.await.map_err(Error::Driver)
+        let registered = self.storage.register(&program, address);
+        registered.await.map_err(Error::Storage)
     }
 
     /// Returns `None` for an instance that has had no event yet.
-    pub async fn state(&self, instance: &Instance) -> Result<Option<P::State>, Error<D::Error>> {
+    pub async fn state(&self, instance: &Instance) -> Result<Option<P::State>, Error<S::Error>> {
         let snapshot = self.load(instance).await?;
         snapshot
             .map(|s| serde_json::from_str(&s.state).map_err(Error::Decode))
@@ -66,7 +66,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
     /// Applies the event, and creates the instance if this is its first one. Returns
     /// once the outcome is stored. After an error it may be stored too, so to try
     /// again safely, use [`Self::send_once`].
-    pub async fn send(&self, instance: &Instance, event: P::Event) -> Result<(), Error<D::Error>> {
+    pub async fn send(&self, instance: &Instance, event: P::Event) -> Result<(), Error<S::Error>> {
         self.apply(instance, &[event], Cause::Unnamed).await?;
         Ok(())
     }
@@ -78,7 +78,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
         instance: &Instance,
         event_id: Uuid,
         event: P::Event,
-    ) -> Result<(), Error<D::Error>> {
+    ) -> Result<(), Error<S::Error>> {
         let cause = Cause::Named(event_id);
         self.apply(instance, &[event], cause).await?;
         Ok(())
@@ -92,7 +92,7 @@ impl<P: Program, D: Driver> Engine<P, D> {
         instance: &Instance,
         events: &[P::Event],
         cause: Cause,
-    ) -> Result<Outcome, Error<D::Error>> {
+    ) -> Result<Outcome, Error<S::Error>> {
         loop {
             let (base, mut state) = match self.load(instance).await? {
                 Some(snapshot) => {
@@ -129,10 +129,10 @@ impl<P: Program, D: Driver> Engine<P, D> {
             };
 
             let outcome = self
-                .driver
+                .storage
                 .commit(&self.program.id(), commit)
                 .await
-                .map_err(Error::Driver)?;
+                .map_err(Error::Storage)?;
             if outcome == Outcome::Conflict {
                 continue;
             }
@@ -143,10 +143,10 @@ impl<P: Program, D: Driver> Engine<P, D> {
         }
     }
 
-    async fn load(&self, instance: &Instance) -> Result<Option<Snapshot>, Error<D::Error>> {
-        self.driver
+    async fn load(&self, instance: &Instance) -> Result<Option<Snapshot>, Error<S::Error>> {
+        self.storage
             .load(&self.program.id(), instance)
             .await
-            .map_err(Error::Driver)
+            .map_err(Error::Storage)
     }
 }

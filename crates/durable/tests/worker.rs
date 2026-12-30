@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, ClaimedTask, Cmd, Commit, Context, Delivery, Destination, Driver, Engine, Failure,
-    Handler, Instance, InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId,
-    Runner, RunnerOptions, Snapshot, Task, UserId, Worker, WorkerOptions,
+    AttemptUse, ClaimedTask, Cmd, Commit, Context, Delivery, Destination, Engine, Failure, Handler,
+    Instance, InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Runner,
+    RunnerOptions, Snapshot, Storage, Task, UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
@@ -147,7 +147,7 @@ impl Unreliable {
     }
 }
 
-impl Driver for Unreliable {
+impl Storage for Unreliable {
     type Error = io::Error;
 
     async fn load(&self, program: &ProgramId, instance: &Instance) -> io::Result<Option<Snapshot>> {
@@ -231,7 +231,7 @@ impl Setup {
             attempts: self.attempts.clone(),
         };
         let runner = Runner::new(self.engine.clone(), actor, runner);
-        let worker = Worker::new(self.engine.driver().clone(), runner, options);
+        let worker = Worker::new(self.engine.storage().clone(), runner, options);
         tokio::spawn(async move { worker.run(shutdown).await })
     }
 
@@ -241,7 +241,7 @@ impl Setup {
     }
 
     fn set_down(&self, down: bool) {
-        self.engine.driver().down.store(down, Ordering::Relaxed);
+        self.engine.storage().down.store(down, Ordering::Relaxed);
     }
 
     async fn assert_state(&self, expected: &[&str]) {
@@ -257,7 +257,7 @@ impl Setup {
     async fn assert_no_tasks_left(&self) {
         sleep(Duration::from_secs(1_000)).await;
         let id = Recorder.id();
-        let tasks = self.engine.driver().claim(Some(&id), 1, 1, WORKER.lease);
+        let tasks = self.engine.storage().claim(Some(&id), 1, 1, WORKER.lease);
         assert_eq!(tasks.await.unwrap(), Vec::new());
     }
 }
@@ -536,8 +536,8 @@ async fn a_command_can_dispatch_several_events() {
 
     // One commit each for the start, for `next`, and for all events of `steps`, which
     // returns without waiting after them.
-    let driver = setup.engine.driver();
-    let snapshot = driver.load(&Recorder.id(), &instance()).await.unwrap();
+    let storage = setup.engine.storage();
+    let snapshot = storage.load(&Recorder.id(), &instance()).await.unwrap();
     assert_eq!(snapshot.unwrap().version, 3);
 }
 
@@ -718,8 +718,8 @@ async fn applies_no_more_events_in_one_commit_than_allowed() {
 
         // One commit each for the start and the end, and the rest for the burst.
         setup.assert_no_tasks_left().await;
-        let driver = setup.engine.driver();
-        let snapshot = driver.load(&Recorder.id(), &instance()).await.unwrap();
+        let storage = setup.engine.storage();
+        let snapshot = storage.load(&Recorder.id(), &instance()).await.unwrap();
         assert_eq!(snapshot.unwrap().version, commits);
     }
 }
@@ -764,7 +764,7 @@ impl Program for NewerRecorder {
 #[tokio::test(start_paused = true)]
 async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     let setup = Setup::new();
-    let newer = Engine::new(NewerRecorder, setup.engine.driver().clone());
+    let newer = Engine::new(NewerRecorder, setup.engine.storage().clone());
     newer.send(&instance(), ()).await.unwrap();
     let older = setup.worker(pending());
     seconds(200).await;
@@ -773,7 +773,7 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
 
     seconds(RUNNER.unreadable_delay.as_secs()).await;
     let id = newer.program().id();
-    let claimed = newer.driver().claim(Some(&id), 1, 1, WORKER.lease);
+    let claimed = newer.storage().claim(Some(&id), 1, 1, WORKER.lease);
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));
@@ -822,7 +822,7 @@ async fn a_worker_delivers_tasks_of_programs_that_it_does_not_know() {
             start: setup.start,
             is_reachable,
         };
-        let worker = Worker::new(setup.engine.driver().clone(), remote, WORKER);
+        let worker = Worker::new(setup.engine.storage().clone(), remote, WORKER);
         tokio::spawn(async move { worker.run(pending()).await });
 
         // Nobody knows yet where to deliver it.
@@ -843,10 +843,13 @@ async fn a_worker_delivers_tasks_of_programs_that_it_does_not_know() {
 async fn does_not_start_a_task_that_arrives_after_its_lease() {
     let setup = Setup::new();
     setup.start(run("a")).await;
-    let driver = setup.engine.driver();
+    let storage = setup.engine.storage();
     let id = Recorder.id();
-    let late = driver.claim(Some(&id), 1, 1, Duration::ZERO).await.unwrap();
-    let current = driver.claim(Some(&id), 1, 1, WORKER.lease).await.unwrap();
+    let late = storage
+        .claim(Some(&id), 1, 1, Duration::ZERO)
+        .await
+        .unwrap();
+    let current = storage.claim(Some(&id), 1, 1, WORKER.lease).await.unwrap();
 
     let actor = Actor {
         start: setup.start,

@@ -4,15 +4,15 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
-use durable::{Delivery, Destination, Driver, Handler, Program, Runner};
+use durable::{Delivery, Destination, Handler, Program, Runner, Storage};
 
 use crate::Access;
 use crate::wire::Task;
 
 /// Takes tasks from the workers and runs them. Nest it at a path of its own, and
 /// [register](durable::Engine::register) the URL of that path.
-pub fn service<P: Program, D: Driver, H: Handler<P>>(
-    runner: Runner<P, D, H>,
+pub fn service<P: Program, S: Storage, H: Handler<P>>(
+    runner: Runner<P, S, H>,
     access: Access,
 ) -> Router {
     Router::new()
@@ -35,8 +35,8 @@ async fn authorize(
 }
 
 /// Answers 4xx only if it did not start the task: the worker relies on that.
-async fn run<P: Program, D: Driver, H: Handler<P>>(
-    State(runner): State<Runner<P, D, H>>,
+async fn run<P: Program, S: Storage, H: Handler<P>>(
+    State(runner): State<Runner<P, S, H>>,
     Json(task): Json<Task>,
 ) -> StatusCode {
     let Some(task) = task.claimed() else {

@@ -12,8 +12,9 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use durable::{
-    ClaimedTask, Cmd, Context, Delivery, Destination, Driver, Engine, Failure, Handler, Instance,
-    InstanceId, Memory, OrgId, Owner, Program, ProgramId, Runner, RunnerOptions, Task, UserId,
+    ClaimedTask, Cmd, Context, Delivery, Destination, Engine, Failure, Handler, Instance,
+    InstanceId, Memory, OrgId, Owner, Program, ProgramId, Runner, RunnerOptions, Storage, Task,
+    UserId,
 };
 use durable_http::{
     Access, Error, GoogleAccess, GoogleAccessOptions, GoogleIdentity, Http, HttpOptions, Identity,
@@ -127,7 +128,7 @@ async fn claim(engine: &Engine<Echo, Memory>, command: &str, address: &str) -> C
     engine.register(address).await.unwrap();
     engine.send(&instance(), Ok(command.into())).await.unwrap();
     let mut claimed = engine
-        .driver()
+        .storage()
         .claim(None, 1, 1, RUNNER.lease)
         .await
         .unwrap();
