@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::mem;
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,9 +17,6 @@ use crate::error::Error;
 pub struct Tables {
     instances: Vec<StoredInstance>,
     tasks: Vec<StoredTask>,
-    /// By program. Older files have none.
-    #[serde(default)]
-    addresses: BTreeMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -122,27 +118,18 @@ impl Tables {
         Ok(Outcome::Applied)
     }
 
-    pub fn register(&mut self, program: &ProgramId, address: String) {
-        self.addresses.insert(program.as_str().into(), address);
-    }
-
     pub fn claim(
         &mut self,
-        program: Option<&ProgramId>,
+        program: &ProgramId,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
         let now = from_now(Duration::ZERO);
-        let addresses = &self.addresses;
-        let is_wanted = |task: &StoredTask| match program {
-            Some(program) => task.instance.program == program.as_str(),
-            None => addresses.contains_key(&task.instance.program),
-        };
         let mut due: Vec<_> = self
             .tasks
             .iter_mut()
-            .filter(|task| is_wanted(task) && task.due_at <= now)
+            .filter(|task| task.instance.program == program.as_str() && task.due_at <= now)
             .collect();
         due.sort_by_key(|task| (task.due_at, task.id));
         let (leftovers, others): (Vec<_>, Vec<_>) = due.into_iter().partition(|task| task.leased);
@@ -152,13 +139,12 @@ impl Tables {
                 let leftover = mem::replace(&mut task.leased, true);
                 task.attempts += 1;
                 task.due_at = from_now(lease);
-                let invalid = || Error::InvalidStoredTask(task.id);
-                let program = &task.instance.program;
                 Ok(ClaimedTask {
                     id: task.id,
-                    program: ProgramId::new(program.clone()).ok_or_else(invalid)?,
-                    address: addresses.get(program).cloned(),
-                    instance: task.instance.instance().ok_or_else(invalid)?,
+                    instance: task
+                        .instance
+                        .instance()
+                        .ok_or(Error::InvalidStoredTask(task.id))?,
                     command: task.command.get().to_owned(),
                     attempt: task.attempts,
                     max_attempts: task.max_attempts,

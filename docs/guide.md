@@ -5,12 +5,10 @@ The [README](../README.md) has an example to start from.
 ## How it works
 
 1. `Engine` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
-2. A `Worker` claims tasks that are due, leases them, and delivers each to the `Runner` of its program.
-3. The `Runner` runs the handler, and renews the lease meanwhile, so a command can take hours. The events that the handler dispatches go through step 1 in order, while it still runs. The commit that removes the task also applies the events that are left when the handler returns.
+2. A `Worker` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
+3. The events that the handler dispatches go through step 1 in order, while it still runs. The commit that removes the task also applies the events that are left when the handler returns.
 
-The worker knows no program. The runner can be in the same process, as in the example, or in a service of its own: see [Run one worker for every program](#run-one-worker-for-every-program).
-
-If a process dies, its leases end and the tasks are delivered again. After a restart, that can be many tasks at once. `takeover_interval` and `takeover_jitter` in `WorkerOptions` spread them out, so that they do not all call the same service at the same moment. New tasks, and retries after an error, do not wait for them. Each worker keeps its own pace, so several workers together take over faster. Any number of processes can send events and run workers.
+If a process dies, its leases end and other workers take over. After a restart, that can be many tasks at once. `takeover_interval` and `takeover_jitter` in `WorkerOptions` spread them out, so that they do not all call the same service at the same moment. New tasks, and retries after an error, do not wait for them. Each worker keeps its own pace, so several workers together take over faster. Any number of processes can send events and run workers.
 
 ## What a program can rely on
 
@@ -27,32 +25,59 @@ Every event rewrites the whole state. Keep large data, such as a transcript, els
 
 A new release must be able to read the states and commands that are stored, so give new fields a default. While a deploy runs, the old release leaves commands that it cannot read to the new one.
 
-Nothing removes instances or the event ids of `send_once` yet. Workers and runners report problems through `tracing`, so their binaries have to install a subscriber.
+Nothing removes instances or the event ids of `send_once` yet. A worker reports problems through `tracing`, so its binary has to install a subscriber.
 
-`WorkerOptions` has every setting of a worker, and `RunnerOptions` those of a program, such as its retries. None has a default, so read them from the config of your binary. The settings of a store, such as the timeouts of Postgres, are arguments of that store.
+`WorkerOptions` has every setting of a worker, and none has a default, so read them from the config of your binary. The settings of a store, such as the timeouts of Postgres, are arguments of that store.
 
-## Run one worker for every program
+## Run programs in other services
 
-The binary [`durable-worker`](../crates/durable-worker/README.md) runs the tasks of every program in a Postgres database. It contains none of them, so you deploy it once. A new program, or a change to one, is a deploy of the service of that program only.
+The binary [`durable-worker`](../crates/durable-worker/README.md) runs any number of programs and contains none of them. Each program lives in a service, which has no database: it only answers the worker. The worker reads the programs and the URLs of their services from its config when it starts.
 
-That service has the program and its handler. It takes tasks over HTTP, and registers the URL where it does so each time it starts:
+```mermaid
+sequenceDiagram
+    participant Service
+    participant Worker as Worker (config: my-program = URL)
+    participant Store
 
-```text
-let engine = Engine::new(MyProgram, postgres);
-let runner = Runner::new(engine.clone(), MyHandler, options);
-let app = Router::new().nest("/durable/my-program", durable_http::service(runner, access));
-engine.register("https://my-service.example.com/durable/my-program").await?;
+    Service->>Worker: /send: an event
+    Worker->>Store: load the state
+    Worker->>Service: /update: state and event
+    Service-->>Worker: new state and commands
+    Worker->>Store: save the state, and a task for each command
+
+    Worker->>Store: claim a task
+    Worker->>Service: /run: the command
+    Service-->>Worker: events, while it runs
+    Note over Service,Store: each event goes through /update, as above
+    Service-->>Worker: done
+    Worker->>Store: remove the task
 ```
 
-- **The service and the worker use the same database.** The worker claims a task, and the service stores what became of it.
-- **Only the worker may call this URL.** Whoever can call it can run any command for any user. `Access::Google` checks an ID token of the service account of the worker. Use `Access::Anyone` only for development.
-- **A task of a program that is not registered waits** until it is.
-- **If the service is down, its tasks wait too.** The worker tries again after `refused_delay`, which does not count as an attempt.
-- **A command does not depend on the worker once it has started.** The service renews the lease, so the command goes on if the worker restarts. On Cloud Run, a service whose CPU is only allocated during requests may stop then. The lease ends, and the command starts again.
-- **All programs share the `concurrency` of the workers.** One with many slow commands can keep the others waiting, so allow more than all of them need, or run more workers.
-- **A worker in another process sees an event only at its next poll.** It looks for the next command at once when one is done, so the steps of an instance follow each other without this wait.
+The service has the program and its handler, and serves both:
 
-To reach services in another way than HTTP, implement `durable::Destination`.
+```text
+let callbacks = durable_http::service(MyProgram, MyHandler, access);
+let app = Router::new().nest("/durable/my-program", callbacks);
+```
+
+The events of the program need `Serialize` and `Deserialize`. Any process sends events and reads states through the worker, with the types of the program:
+
+```text
+let worker = WorkerClient::<MyProgram>::new(&MyProgram.id(), &worker_url, identity, options)?;
+worker.send_once(&instance, event_id, &event).await?;
+let state = worker.state(&instance).await?;
+```
+
+A program sends events to another one in the same way, from its handler.
+
+- **A changed program needs no deploy of the worker.** A new one needs a new config and a restart of the worker.
+- **Only the worker may call a service, and only the service of a program may send its events.** Whoever can do so can act for any user. `Access::Google` checks an ID token of the service account of the caller. Use `Access::Anyone` only for development.
+- **If the service is down, its tasks wait.** The worker tries again after `refused_delay`, which does not count as an attempt. Sending an event fails meanwhile, so try again with `send_once`.
+- **If the worker stops, running commands stop too.** Their handlers are dropped at the next `.await`, and the commands start again once their leases end. This counts as an attempt.
+- **A command can last as long as one HTTP request.** That is `run_timeout`, and at most 60 minutes for a service on Cloud Run.
+- **Each program has its own `concurrency`**, so a slow one does not keep the others waiting.
+
+To reach programs in another way than HTTP, implement `durable::Rules` and `durable::Runner`.
 
 ## Use it with Postgres
 
@@ -70,9 +95,9 @@ A change survives a crash: it writes a new file and then swaps the two. Several 
 
 Every change rewrites the whole file, so it gets slower as the file grows. Use Postgres for a service.
 
-## Use another driver
+## Use another storage
 
-Implement `durable::Driver`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every driver. `durable::Memory` is one for tests, and follows Tokio's paused clock.
+Implement `durable::Storage`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's paused clock.
 
 ## Develop
 

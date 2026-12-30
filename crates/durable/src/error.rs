@@ -1,12 +1,14 @@
-/// `D` is the error of the [`crate::Driver`].
+/// `S` is the error of the [`crate::Storage`], and `R` that of the [`crate::Rules`].
 #[derive(Debug, thiserror::Error)]
-pub enum Error<D: std::error::Error + 'static> {
+pub enum Error<S: std::error::Error + 'static, R: std::error::Error + 'static = serde_json::Error> {
     /// After a failed commit the outcome can be unknown: see [`crate::Engine::send`].
-    #[error("the durable driver failed")]
-    Driver(#[source] D),
-    #[error("could not encode a state or command as JSON")]
-    Encode(#[source] serde_json::Error),
+    #[error("the durable storage failed")]
+    Storage(#[source] S),
+    /// For a [`crate::Program`] in this process: its types do not fit JSON, or no longer
+    /// fit what an earlier release stored.
+    #[error("the program could not apply an event")]
+    Rules(#[source] R),
     /// The program's types no longer fit what an earlier release stored.
-    #[error("could not decode a stored state or command")]
-    Decode(#[source] serde_json::Error),
+    #[error("could not decode a stored state")]
+    State(#[source] serde_json::Error),
 }

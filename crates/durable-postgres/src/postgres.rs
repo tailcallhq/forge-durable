@@ -6,15 +6,15 @@ use diesel::sql_types::{Array, BigInt, Bool, Interval, Nullable, Text, Uuid as U
 use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Lease, OrgId, Outcome,
-    Owner, ProgramId, Snapshot, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, OrgId, Outcome, Owner,
+    ProgramId, Snapshot, Storage, UserId,
 };
 use uuid::Uuid;
 
 use crate::database::{Database, Limits};
 use crate::error::{Error, InvalidDatabaseUrl};
 
-/// A [`Driver`] with a connection pool of its own, which its clones share.
+/// A [`Storage`] with a connection pool of its own, which its clones share.
 #[derive(Clone)]
 pub struct Postgres {
     database: Database,
@@ -46,10 +46,6 @@ struct InstanceRow {
 struct ClaimedRow {
     #[diesel(sql_type = UuidSql)]
     id: Uuid,
-    #[diesel(sql_type = Text)]
-    program: String,
-    #[diesel(sql_type = Nullable<Text>)]
-    address: Option<String>,
     #[diesel(sql_type = Text)]
     org_id: String,
     #[diesel(sql_type = Text)]
@@ -85,8 +81,6 @@ impl TryFrom<ClaimedRow> for ClaimedTask {
             .transpose()?;
         Ok(ClaimedTask {
             id: row.id,
-            program: ProgramId::new(row.program).ok_or_else(invalid)?,
-            address: row.address,
             instance: Instance { owner, id },
             command: row.command,
             attempt: u32::try_from(row.attempts).map_err(|_| invalid())?,
@@ -96,7 +90,7 @@ impl TryFrom<ClaimedRow> for ClaimedTask {
     }
 }
 
-impl Driver for Postgres {
+impl Storage for Postgres {
     type Error = Error;
 
     async fn load(
@@ -129,23 +123,15 @@ impl Driver for Postgres {
             .await
     }
 
-    async fn register(&self, program: &ProgramId, address: &str) -> Result<(), Error> {
-        let query = sql_query(include_str!("../sql/register.sql"))
-            .bind::<Text, _>(program.as_str())
-            .bind::<Text, _>(address);
-        self.database.run(async |c| query.execute(c).await).await?;
-        Ok(())
-    }
-
     async fn claim(
         &self,
-        program: Option<&ProgramId>,
+        program: &ProgramId,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
         let query = sql_query(include_str!("../sql/claim.sql"))
-            .bind::<Nullable<Text>, _>(program.map(ProgramId::as_str))
+            .bind::<Text, _>(program.as_str())
             .bind::<BigInt, _>(i64::try_from(limit).unwrap_or(i64::MAX))
             .bind::<BigInt, _>(i64::try_from(max_leftovers).unwrap_or(i64::MAX))
             .bind::<Interval, _>(interval(lease));

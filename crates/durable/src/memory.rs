@@ -9,10 +9,10 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, ProgramId, Snapshot,
+    AttemptUse, Cause, ClaimedTask, Commit, Instance, Lease, Outcome, ProgramId, Snapshot, Storage,
 };
 
-/// A [`Driver`] for tests, which forgets everything when the last clone is dropped.
+/// A [`Storage`] for tests, which forgets everything when the last clone is dropped.
 /// It follows Tokio's clock, so tests can pause time.
 #[derive(Clone, Default)]
 pub struct Memory {
@@ -24,7 +24,6 @@ struct Tables {
     /// By program and instance.
     instances: HashMap<(ProgramId, Instance), StoredInstance>,
     tasks: HashMap<Uuid, StoredTask>,
-    addresses: HashMap<ProgramId, String>,
 }
 
 #[derive(Default)]
@@ -58,7 +57,7 @@ impl Tables {
     }
 }
 
-impl Driver for Memory {
+impl Storage for Memory {
     type Error = Infallible;
 
     async fn load(
@@ -118,31 +117,19 @@ impl Driver for Memory {
         Ok(Outcome::Applied)
     }
 
-    async fn register(&self, program: &ProgramId, address: &str) -> Result<(), Infallible> {
-        let addresses = &mut self.tables().addresses;
-        addresses.insert(program.clone(), address.to_owned());
-        Ok(())
-    }
-
     async fn claim(
         &self,
-        program: Option<&ProgramId>,
+        program: &ProgramId,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Infallible> {
         let now = Instant::now();
         let mut tables = self.tables();
-        let Tables {
-            tasks, addresses, ..
-        } = &mut *tables;
-        let is_wanted = |task: &StoredTask| match program {
-            Some(program) => task.program == *program,
-            None => addresses.contains_key(&task.program),
-        };
-        let mut due: Vec<_> = tasks
+        let mut due: Vec<_> = tables
+            .tasks
             .iter_mut()
-            .filter(|(_, task)| is_wanted(task) && task.due_at <= now)
+            .filter(|(_, task)| task.program == *program && task.due_at <= now)
             .collect();
         due.sort_by_key(|(id, task)| (task.due_at, **id));
         let (leftovers, others): (Vec<_>, Vec<_>) =
@@ -154,8 +141,6 @@ impl Driver for Memory {
             task.due_at = now + lease;
             ClaimedTask {
                 id: *id,
-                program: task.program.clone(),
-                address: addresses.get(&task.program).cloned(),
                 instance: task.instance.clone(),
                 command: task.command.clone(),
                 attempt: task.attempts,

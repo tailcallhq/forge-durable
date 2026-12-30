@@ -12,31 +12,31 @@ use serde::Deserialize;
 
 use crate::Error;
 
-/// Who may deliver tasks to a service.
+/// Who may call: the worker in a service, and a service in the worker.
 #[derive(Clone)]
 pub enum Access {
-    /// Whoever can reach the service can make it run any command for any user. Only for
-    /// development.
+    /// Whoever can reach it can run any command and send any event for any user. Only
+    /// for development.
     Anyone,
     Google(GoogleAccess),
 }
 
-/// Only a worker that runs as one service account of Google Cloud.
+/// Only a process that runs as one service account of Google Cloud.
 #[derive(Clone)]
 pub struct GoogleAccess {
     keys: Arc<JwksClient<WebSource>>,
     audience: String,
-    worker_email: String,
+    caller_email: String,
 }
 
 /// Every setting of [`GoogleAccess`], without defaults.
 #[derive(Debug, Clone)]
 pub struct GoogleAccessOptions {
-    /// The address that the program registers, without its path, such as
+    /// The URL that the caller uses, without its path, such as
     /// `https://harness-abc.run.app`.
     pub audience: String,
-    /// The service account of the worker.
-    pub worker_email: String,
+    /// The service account of the caller.
+    pub caller_email: String,
     /// The keys of Google: [`GOOGLE_KEYS_URL`], except in tests.
     pub keys_url: Url,
     pub keys_timeout: Duration,
@@ -72,7 +72,7 @@ impl GoogleAccess {
         Ok(Self {
             keys: Arc::new(keys),
             audience: options.audience,
-            worker_email: options.worker_email,
+            caller_email: options.caller_email,
         })
     }
 
@@ -82,10 +82,10 @@ impl GoogleAccess {
             Ok(claims) => {
                 GOOGLE_ISSUERS.contains(&claims.iss.as_str())
                     && claims.email_verified
-                    && claims.email == self.worker_email
+                    && claims.email == self.caller_email
             }
             Err(error) => {
-                tracing::warn!(?error, "could not verify the token of a worker");
+                tracing::warn!(?error, "could not verify the token of a caller");
                 false
             }
         }

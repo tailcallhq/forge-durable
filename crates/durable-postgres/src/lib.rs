@@ -1,4 +1,4 @@
-//! Stores durable programs in Postgres: implements `durable::Driver` in the schema
+//! Stores durable programs in Postgres: implements `durable::Storage` in the schema
 //! `durable` of a database, which it can share with other tables.
 
 mod database;

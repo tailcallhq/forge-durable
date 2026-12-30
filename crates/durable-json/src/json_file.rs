@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use durable::{
-    AttemptUse, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, ProgramId, Snapshot,
+    AttemptUse, ClaimedTask, Commit, Instance, Lease, Outcome, ProgramId, Snapshot, Storage,
 };
 
 use crate::error::Error;
 use crate::file;
 use crate::tables::Tables;
 
-/// A [`Driver`] in one JSON file, which several processes on one machine can share.
+/// A [`Storage`] in one JSON file, which several processes on one machine can share.
 /// Every change rewrites the whole file, so keep it to small amounts of data.
 #[derive(Clone)]
 pub struct JsonFile {
@@ -39,7 +39,7 @@ impl JsonFile {
     }
 }
 
-impl Driver for JsonFile {
+impl Storage for JsonFile {
     type Error = Error;
 
     async fn load(
@@ -57,24 +57,15 @@ impl Driver for JsonFile {
             .await
     }
 
-    async fn register(&self, program: &ProgramId, address: &str) -> Result<(), Error> {
-        let (program, address) = (program.clone(), address.to_owned());
-        self.update(move |tables| {
-            tables.register(&program, address);
-            Ok(())
-        })
-        .await
-    }
-
     async fn claim(
         &self,
-        program: Option<&ProgramId>,
+        program: &ProgramId,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
-        let program = program.cloned();
-        self.update(move |tables| tables.claim(program.as_ref(), limit, max_leftovers, lease))
+        let program = program.clone();
+        self.update(move |tables| tables.claim(&program, limit, max_leftovers, lease))
             .await
     }
 

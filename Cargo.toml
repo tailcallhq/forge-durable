@@ -22,6 +22,7 @@ diesel = { version = "2.4", default-features = false, features = ["postgres_back
 diesel-async = { version = "0.10", features = ["deadpool", "migrations", "postgres"] }
 diesel_migrations = "2.4"
 envconfig = "0.11"
+futures-util = { version = "0.3", default-features = false }
 gh-workflow = "0.10"
 # `jwks_client_rs` leaves the choice of the cryptography to the application.
 jsonwebtoken = { version = "11", features = ["rust_crypto"] }
