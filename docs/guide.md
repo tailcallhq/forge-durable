@@ -18,6 +18,8 @@ If a process dies, its leases end and other workers take over. After a restart, 
 - **No failure is silent.** Once a command is out of attempts, `Program::failed` turns it into an event. `Failure::Interrupted` means that nobody knows how far the last attempt got.
 - **Commands run concurrently and in no fixed order.** To run them one after another, return the next one from the update that handles the first result.
 - **`Cmd::after` is a durable timer.** There is no way to cancel a command. Let `update` ignore an event that comes too late.
+- **`Cmd::at_next` runs a command at the next time of a `Schedule`**, a cron expression in a time zone. It runs once. To repeat it, return it again from `update`, for the result and also for `Program::failed`. So the program decides when to stop, what to do after a failure, and whether to change the schedule. Let the handler dispatch an event each time, or the chain ends.
+- **A schedule never runs the same time twice in a row, and never catches up.** The next time counts from when the result is stored, by the clock of the storage. Times that pass while the command still runs are skipped. If no worker runs, the command runs once as soon as there is one, and then follows the schedule again.
 - **`send_once` ignores a repeat.** Give the event an id, and retry it as often as needed. After an error from plain `send`, the event may have been stored.
 - **Instances belong to an owner**, a user within an Org. The same id of another owner is another instance, so there is no way to reach it by accident. Checking who the caller is stays the job of the caller.
 
@@ -47,7 +49,7 @@ Every change rewrites the whole file, so it gets slower as the file grows. Use P
 
 ## Use another storage
 
-Implement `durable::Storage`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's paused clock.
+Implement `durable::Storage`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's paused clock, also for schedules.
 
 ## Develop
 

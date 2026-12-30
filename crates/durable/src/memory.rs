@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::mem;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -13,9 +13,11 @@ use crate::{
 };
 
 /// A [`Storage`] for tests, which forgets everything when the last clone is dropped.
-/// It follows Tokio's clock, so tests can pause time.
-#[derive(Clone, Default)]
+/// It follows Tokio's clock, so tests can pause time. It is created at the start of
+/// 1970 in UTC, a Thursday, so the times of a [`crate::Schedule`] are always the same.
+#[derive(Clone)]
 pub struct Memory {
+    created_at: Instant,
     tables: Arc<Mutex<Tables>>,
 }
 
@@ -44,6 +46,15 @@ struct StoredTask {
     leased: bool,
 }
 
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            created_at: Instant::now(),
+            tables: Arc::default(),
+        }
+    }
+}
+
 impl Memory {
     fn tables(&self) -> MutexGuard<'_, Tables> {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
@@ -59,6 +70,10 @@ impl Tables {
 
 impl Storage for Memory {
     type Error = Infallible;
+
+    async fn now(&self) -> Result<SystemTime, Infallible> {
+        Ok(UNIX_EPOCH + self.created_at.elapsed())
+    }
 
     async fn load(
         &self,

@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
 
@@ -11,6 +11,10 @@ use crate::{Instance, ProgramId};
 /// on its own clock.
 pub trait Storage: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
+
+    /// What its own clock says, which also decides when a task is due. So the times of a
+    /// [`crate::Schedule`] do not depend on the clocks of the workers.
+    fn now(&self) -> impl Future<Output = Result<SystemTime, Self::Error>> + Send;
 
     /// Returns `None` for an instance that has had no event yet.
     fn load(

@@ -1,5 +1,7 @@
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+use crate::Schedule;
 
 /// What an update asks for: any number of commands, which the engine queues as tasks
 /// in the same commit as the new state.
@@ -13,7 +15,19 @@ pub struct Cmd<C> {
 pub struct Call<C> {
     pub command: C,
     pub after: Duration,
+    pub schedule: Option<Schedule>,
     pub max_attempts: Option<NonZeroU32>,
+}
+
+impl<C> Call<C> {
+    /// How long after `now` it may run.
+    pub fn delay(&self, now: SystemTime) -> Duration {
+        let next = || {
+            let next = self.schedule.as_ref()?.next(now.checked_add(self.after)?)?;
+            next.duration_since(now).ok()
+        };
+        next().unwrap_or(self.after)
+    }
 }
 
 impl<C> Cmd<C> {
@@ -25,6 +39,7 @@ impl<C> Cmd<C> {
         let call = Call {
             command,
             after: Duration::ZERO,
+            schedule: None,
             max_attempts: None,
         };
         Self { calls: vec![call] }
@@ -42,6 +57,16 @@ impl<C> Cmd<C> {
     pub fn after(mut self, delay: Duration) -> Self {
         for call in &mut self.calls {
             call.after = delay;
+        }
+        self
+    }
+
+    /// Runs them once, at the next time of the schedule. To repeat them, return this
+    /// again from the update that handles the result, and from the one that handles the
+    /// failure. With [`Self::after`], it is the next time after that delay.
+    pub fn at_next(mut self, schedule: &Schedule) -> Self {
+        for call in &mut self.calls {
+            call.schedule = Some(schedule.clone());
         }
         self
     }

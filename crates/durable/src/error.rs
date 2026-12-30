@@ -10,3 +10,10 @@ pub enum Error<S: std::error::Error + 'static> {
     #[error("could not decode a stored state or command")]
     Decode(#[source] serde_json::Error),
 }
+
+/// Why a cron expression and a time zone make no [`crate::Schedule`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid schedule: {reason}")]
+pub struct InvalidSchedule {
+    pub reason: String,
+}

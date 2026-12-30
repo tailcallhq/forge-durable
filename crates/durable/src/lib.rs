@@ -7,6 +7,7 @@ mod error;
 mod instance;
 mod memory;
 mod program;
+mod schedule;
 mod storage;
 mod worker;
 
@@ -16,5 +17,6 @@ pub use error::*;
 pub use instance::*;
 pub use memory::*;
 pub use program::*;
+pub use schedule::*;
 pub use storage::*;
 pub use worker::*;

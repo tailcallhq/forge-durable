@@ -6,12 +6,12 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use durable::{
     AttemptUse, ClaimedTask, Cmd, Commit, Context, Engine, Failure, Handler, Instance, InstanceId,
-    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Snapshot, Storage, Task, UserId,
-    Worker, WorkerOptions,
+    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Schedule, Snapshot, Storage, Task,
+    UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
@@ -63,6 +63,9 @@ impl Program for Recorder {
                 // `a>b` runs `b` once `a` is done.
                 let next = command.split_once('>').map(|(_, next)| next.to_owned());
                 state.push(format!("{command} done"));
+                if command.ends_with("tick") {
+                    return (Cmd::run(command).at_next(&every_10_seconds()), state);
+                }
                 (next.map_or_else(Cmd::none, Cmd::run), state)
             }
             Event::Failed(command, failure) => {
@@ -118,7 +121,7 @@ impl Handler<Recorder> for Actor {
                 }
                 sleep(Duration::from_secs(1)).await;
             }
-            "slow" => sleep(Duration::from_secs(100)).await,
+            "slow" | "slow tick" => sleep(Duration::from_secs(100)).await,
             _ => {}
         }
         ctx.dispatch(Event::Done(command));
@@ -144,6 +147,10 @@ impl Unreliable {
 
 impl Storage for Unreliable {
     type Error = io::Error;
+
+    async fn now(&self) -> io::Result<SystemTime> {
+        Ok(self.up()?.now().await.unwrap())
+    }
 
     async fn load(&self, program: &ProgramId, instance: &Instance) -> io::Result<Option<Snapshot>> {
         Ok(self.up()?.load(program, instance).await.unwrap())
@@ -252,6 +259,10 @@ fn run(command: &str) -> Cmd<String> {
     Cmd::run(command.to_owned())
 }
 
+fn every_10_seconds() -> Schedule {
+    Schedule::cron("*/10 * * * * *", "UTC").unwrap()
+}
+
 async fn seconds(seconds: u64) {
     sleep(Duration::from_secs(seconds)).await;
 }
@@ -305,6 +316,53 @@ async fn a_delay_outlives_the_worker() {
     setup.assert_attempts(&[]);
     seconds(20).await;
     setup.assert_attempts(&["later at 3600s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeats_a_command_on_a_schedule() {
+    let setup = Setup::new();
+    setup.worker(pending());
+    seconds(5).await;
+    setup.start(run("tick").at_next(&every_10_seconds())).await;
+    seconds(30).await;
+    setup.assert_attempts(&["tick at 10s", "tick at 20s", "tick at 30s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_command_skips_the_times_that_pass_while_it_runs() {
+    let setup = Setup::new();
+    setup.worker(pending());
+    let cmd = run("slow tick").at_next(&every_10_seconds());
+    setup.start(cmd).await;
+    seconds(125).await;
+    setup.assert_attempts(&["slow tick at 10s", "slow tick at 120s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn makes_up_once_for_the_times_that_pass_without_a_worker() {
+    let setup = Setup::new();
+    setup.start(run("tick").at_next(&every_10_seconds())).await;
+    seconds(35).await;
+    setup.worker(pending());
+    seconds(10).await;
+    setup.assert_attempts(&["tick at 35s", "tick at 40s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delay_moves_a_scheduled_command_to_a_later_time() {
+    let setup = Setup::new();
+    setup.worker(pending());
+    let (schedule, delay) = (every_10_seconds(), Duration::from_secs(15));
+    let cmds = [
+        run("a").after(delay).at_next(&schedule),
+        run("b").at_next(&schedule).after(delay),
+        run("c").after(delay),
+    ];
+    setup.start(Cmd::batch(cmds)).await;
+    setup.assert_no_tasks_left().await;
+    let mut attempts = setup.attempts.lock().unwrap().clone();
+    attempts.sort();
+    assert_eq!(attempts, ["a at 20s", "b at 20s", "c at 15s"]);
 }
 
 #[tokio::test(start_paused = true)]

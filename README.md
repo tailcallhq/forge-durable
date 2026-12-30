@@ -133,6 +133,14 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
 
 A command can run more than once, for example after a crash, so make its side effects safe to repeat or limit it with `Cmd::max_attempts(1)`.
 
+## Schedules
+
+`Cmd::at_next` runs a command at the next time of a cron expression, in the time zone that you name. The program returns it again after each run, so it also decides when to stop. The crate [`reminder`](crates/reminder/README.md) is a complete example:
+
+```bash
+cargo run -p reminder
+```
+
 ## Stores
 
 | Crate | Store | Use it for |
