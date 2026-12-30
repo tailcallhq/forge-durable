@@ -6,15 +6,15 @@ use diesel::sql_types::{Array, BigInt, Bool, Interval, Nullable, Text, Uuid as U
 use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, InstanceId, Lease, OrgId, Outcome,
-    Owner, ProgramId, Snapshot, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, OrgId, Outcome, Owner,
+    ProgramId, Snapshot, Storage, UserId,
 };
 use uuid::Uuid;
 
 use crate::database::{Database, Limits};
 use crate::error::{Error, InvalidDatabaseUrl};
 
-/// A [`Driver`] with a connection pool of its own, which its clones share.
+/// A [`Storage`] with a connection pool of its own, which its clones share.
 #[derive(Clone)]
 pub struct Postgres {
     database: Database,
@@ -90,7 +90,7 @@ impl TryFrom<ClaimedRow> for ClaimedTask {
     }
 }
 
-impl Driver for Postgres {
+impl Storage for Postgres {
     type Error = Error;
 
     async fn load(

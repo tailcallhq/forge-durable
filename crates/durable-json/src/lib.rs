@@ -1,4 +1,4 @@
-//! Stores durable programs in a JSON file: implements `durable::Driver` for
+//! Stores durable programs in a JSON file: implements `durable::Storage` for
 //! examples, tools and development.
 
 mod error;

@@ -9,10 +9,10 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Commit, Driver, Instance, Lease, Outcome, ProgramId, Snapshot,
+    AttemptUse, Cause, ClaimedTask, Commit, Instance, Lease, Outcome, ProgramId, Snapshot, Storage,
 };
 
-/// A [`Driver`] for tests, which forgets everything when the last clone is dropped.
+/// A [`Storage`] for tests, which forgets everything when the last clone is dropped.
 /// It follows Tokio's clock, so tests can pause time.
 #[derive(Clone, Default)]
 pub struct Memory {
@@ -57,7 +57,7 @@ impl Tables {
     }
 }
 
-impl Driver for Memory {
+impl Storage for Memory {
     type Error = Infallible;
 
     async fn load(
