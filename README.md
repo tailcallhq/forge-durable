@@ -124,7 +124,7 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let store = JsonFile::new("guess-number.json", LOCK_RETRY);
+    let store = JsonFile::new(FILE, LOCK_RETRY);
     let engine = Engine::new(GuessNumber, store.clone());
     engine.send(&game(), Event::Started).await?;
 
@@ -141,6 +141,8 @@ A command can run more than once, for example after a crash, so make its side ef
 ## One worker for every program
 
 Here the worker runs in the same process as the game. For services, deploy the binary [`durable-worker`](crates/durable-worker/README.md) once. It contains no program: it calls the service of each one over HTTP, so programs can change and new ones can appear without another deploy of the worker. The [guide](docs/guide.md#run-one-worker-for-every-program) shows how.
+
+To try it without a database, play the same game with [a worker in another process](crates/guess-number/README.md#two-processes).
 
 ## Stores
 

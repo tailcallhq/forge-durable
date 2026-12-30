@@ -1152,12 +1152,15 @@ dependencies = [
 name = "guess-number"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "durable",
+ "durable-http",
  "durable-json",
  "pretty_assertions",
  "rand 0.10.5",
  "serde",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing-subscriber",
 ]
