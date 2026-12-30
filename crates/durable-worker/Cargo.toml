@@ -1,0 +1,23 @@
+[package]
+name = "durable-worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+durable.workspace = true
+durable-http.workspace = true
+durable-postgres.workspace = true
+envconfig.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+pretty_assertions.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["net", "process"] }
+tokio-postgres.workspace = true
+uuid = { workspace = true, features = ["v4"] }

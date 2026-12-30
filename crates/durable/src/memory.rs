@@ -24,6 +24,7 @@ struct Tables {
     /// By program and instance.
     instances: HashMap<(ProgramId, Instance), StoredInstance>,
     tasks: HashMap<Uuid, StoredTask>,
+    addresses: HashMap<ProgramId, String>,
 }
 
 #[derive(Default)]
@@ -117,19 +118,31 @@ impl Driver for Memory {
         Ok(Outcome::Applied)
     }
 
+    async fn register(&self, program: &ProgramId, address: &str) -> Result<(), Infallible> {
+        let addresses = &mut self.tables().addresses;
+        addresses.insert(program.clone(), address.to_owned());
+        Ok(())
+    }
+
     async fn claim(
         &self,
-        program: &ProgramId,
+        program: Option<&ProgramId>,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Infallible> {
         let now = Instant::now();
         let mut tables = self.tables();
-        let mut due: Vec<_> = tables
-            .tasks
+        let Tables {
+            tasks, addresses, ..
+        } = &mut *tables;
+        let is_wanted = |task: &StoredTask| match program {
+            Some(program) => task.program == *program,
+            None => addresses.contains_key(&task.program),
+        };
+        let mut due: Vec<_> = tasks
             .iter_mut()
-            .filter(|(_, task)| task.program == *program && task.due_at <= now)
+            .filter(|(_, task)| is_wanted(task) && task.due_at <= now)
             .collect();
         due.sort_by_key(|(id, task)| (task.due_at, **id));
         let (leftovers, others): (Vec<_>, Vec<_>) =
@@ -141,6 +154,8 @@ impl Driver for Memory {
             task.due_at = now + lease;
             ClaimedTask {
                 id: *id,
+                program: task.program.clone(),
+                address: addresses.get(&task.program).cloned(),
                 instance: task.instance.clone(),
                 command: task.command.clone(),
                 attempt: task.attempts,

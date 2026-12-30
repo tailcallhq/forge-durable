@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{Cause, Cmd, Commit, Driver, Error, Instance, NewTask, Outcome, Program, Snapshot};
 
 /// Applies events to the instances of a program. Any number of processes can do so at
-/// once. It runs no commands: for that, start a [`crate::Worker`].
+/// once. It runs no commands: that is the job of a [`crate::Runner`].
 pub struct Engine<P, D> {
     program: Arc<P>,
     driver: D,
@@ -44,6 +44,15 @@ impl<P: Program, D: Driver> Engine<P, D> {
     /// not wait for their next poll.
     pub fn queued(&self) -> &Notify {
         &self.queued
+    }
+
+    /// Stores the address of the service with the [`crate::Runner`] of this program, so
+    /// that a worker in another process can deliver its tasks. Do this whenever the
+    /// service starts. The [`crate::Destination`] of the worker decides what an address is.
+    pub async fn register(&self, address: &str) -> Result<(), Error<D::Error>> {
+        let program = self.program.id();
+        let registered = self.driver.register(&program, address);
+        registered.await.map_err(Error::Driver)
     }
 
     /// Returns `None` for an instance that has had no event yet.

@@ -8,6 +8,7 @@ mod error;
 mod instance;
 mod memory;
 mod program;
+mod runner;
 mod worker;
 
 pub use cmd::*;
@@ -17,4 +18,5 @@ pub use error::*;
 pub use instance::*;
 pub use memory::*;
 pub use program::*;
+pub use runner::*;
 pub use worker::*;

@@ -7,22 +7,30 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use durable::{Engine, Error, Instance, InstanceId, OrgId, Owner, UserId, Worker, WorkerOptions};
+use durable::{
+    Engine, Error, Instance, InstanceId, OrgId, Owner, Runner, RunnerOptions, UserId, Worker,
+    WorkerOptions,
+};
 use durable_json::JsonFile;
 use tokio::sync::Notify;
 
 use crate::handler::GameHandler;
 use crate::program::{Event, GuessNumber};
 
-const OPTIONS: WorkerOptions = WorkerOptions {
+const WORKER: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::MIN,
-    // How long it takes to go on after a crash.
     lease: Duration::from_secs(1),
-    lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_millis(100),
     // Only one command runs at once, so there is nothing to spread out.
     takeover_interval: Duration::ZERO,
     takeover_jitter: Duration::ZERO,
+    refused_delay: Duration::from_secs(1),
+};
+
+const RUNNER: RunnerOptions = RunnerOptions {
+    // How long it takes to go on after a crash.
+    lease: Duration::from_secs(1),
+    lease_renewals: NonZeroU32::new(2).unwrap(),
     // You can leave the game and come back as often as you like.
     max_attempts: NonZeroU32::MAX,
     min_backoff: Duration::from_secs(1),
@@ -41,11 +49,13 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json", LOCK_RETRY));
+    let store = JsonFile::new("guess-number.json", LOCK_RETRY);
+    let engine = Engine::new(GuessNumber, store.clone());
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
-    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
+    let runner = Runner::new(engine, GameHandler::new(exit.clone()), RUNNER);
+    let worker = Worker::new(store, runner, WORKER);
     worker.run(exit.notified()).await;
     Ok(())
 }

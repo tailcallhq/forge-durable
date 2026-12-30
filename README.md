@@ -12,6 +12,9 @@ durable = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" 
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 
+# To run in a service, with a worker in another process:
+durable-http = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" }
+
 # Pick a store:
 durable-json = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" }
 durable-postgres = { git = "https://github.com/tailcallhq/forge-durable", tag = "v0.1.0" }
@@ -113,7 +116,7 @@ impl Handler<GuessNumber> for GameHandler {
 }
 ```
 
-The engine stores the game, here in a JSON file, and the worker runs the commands until the player wants to exit:
+The engine stores the game, here in a JSON file. The worker takes the commands from there to the runner, which runs them, until the player wants to exit:
 
 ```rust
 #[tokio::main]
@@ -121,17 +124,23 @@ async fn main() -> Result<(), Error<durable_json::Error>> {
     // The worker reports problems through `tracing`.
     tracing_subscriber::fmt().init();
 
-    let engine = Engine::new(GuessNumber, JsonFile::new("guess-number.json", LOCK_RETRY));
+    let store = JsonFile::new("guess-number.json", LOCK_RETRY);
+    let engine = Engine::new(GuessNumber, store.clone());
     engine.send(&game(), Event::Started).await?;
 
     let exit = Arc::new(Notify::new());
-    let worker = Worker::new(engine, GameHandler::new(exit.clone()), OPTIONS);
+    let runner = Runner::new(engine, GameHandler::new(exit.clone()), RUNNER);
+    let worker = Worker::new(store, runner, WORKER);
     worker.run(exit.notified()).await;
     Ok(())
 }
 ```
 
 A command can run more than once, for example after a crash, so make its side effects safe to repeat or limit it with `Cmd::max_attempts(1)`.
+
+## One worker for every program
+
+Here the worker runs in the same process as the game. For services, deploy the binary [`durable-worker`](crates/durable-worker/README.md) once. It contains no program: it calls the service of each one over HTTP, so programs can change and new ones can appear without another deploy of the worker. The [guide](docs/guide.md#run-one-worker-for-every-program) shows how.
 
 ## Stores
 

@@ -57,15 +57,24 @@ impl Driver for JsonFile {
             .await
     }
 
+    async fn register(&self, program: &ProgramId, address: &str) -> Result<(), Error> {
+        let (program, address) = (program.clone(), address.to_owned());
+        self.update(move |tables| {
+            tables.register(&program, address);
+            Ok(())
+        })
+        .await
+    }
+
     async fn claim(
         &self,
-        program: &ProgramId,
+        program: Option<&ProgramId>,
         limit: usize,
         max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
-        let program = program.clone();
-        self.update(move |tables| tables.claim(&program, limit, max_leftovers, lease))
+        let program = program.cloned();
+        self.update(move |tables| tables.claim(program.as_ref(), limit, max_leftovers, lease))
             .await
     }
 

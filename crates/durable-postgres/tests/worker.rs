@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use durable::{
     Cmd, Context, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId,
-    Task, UserId, Worker, WorkerOptions,
+    Runner, RunnerOptions, Task, UserId, Worker, WorkerOptions,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -19,13 +19,18 @@ const LIMITS: Limits = Limits {
     max_connections: 10,
 };
 
-const OPTIONS: WorkerOptions = WorkerOptions {
+const WORKER: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(4).unwrap(),
     lease: Duration::from_millis(500),
-    lease_renewals: NonZeroU32::new(2).unwrap(),
     poll_interval: Duration::from_millis(20),
     takeover_interval: Duration::from_millis(20),
     takeover_jitter: Duration::from_millis(10),
+    refused_delay: Duration::from_millis(50),
+};
+
+const RUNNER: RunnerOptions = RunnerOptions {
+    lease: Duration::from_millis(500),
+    lease_renewals: NonZeroU32::new(2).unwrap(),
     max_attempts: NonZeroU32::new(3).unwrap(),
     min_backoff: Duration::from_millis(10),
     backoff_factor: NonZeroU32::new(2).unwrap(),
@@ -117,7 +122,9 @@ async fn engine(id: &ProgramId) -> Engine<Squares, Postgres> {
 async fn several_workers_apply_every_result_once() {
     let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
     for _ in 0..3 {
-        let worker = Worker::new(engine(&id).await, Multiply, OPTIONS);
+        let engine = engine(&id).await;
+        let driver = engine.driver().clone();
+        let worker = Worker::new(driver, Runner::new(engine, Multiply, RUNNER), WORKER);
         tokio::spawn(async move { worker.run(std::future::pending()).await });
     }
 
@@ -140,7 +147,7 @@ async fn several_workers_apply_every_result_once() {
             if sum.pending == 0 {
                 return sum;
             }
-            tokio::time::sleep(OPTIONS.poll_interval).await;
+            tokio::time::sleep(WORKER.poll_interval).await;
         }
     };
     let sum = tokio::time::timeout(Duration::from_secs(20), finished)

@@ -9,17 +9,27 @@ publish = false
 
 [workspace.dependencies]
 durable = { path = "crates/durable" }
+durable-http = { path = "crates/durable-http" }
 durable-json = { path = "crates/durable-json" }
+durable-postgres = { path = "crates/durable-postgres" }
 
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
+base64 = "0.22"
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 # `postgres_backend` is Diesel's Postgres SQL dialect without libpq; the
 # connection itself is tokio-postgres, through diesel-async.
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "uuid"] }
 diesel-async = { version = "0.10", features = ["deadpool", "migrations", "postgres"] }
 diesel_migrations = "2.4"
+envconfig = "0.11"
 gh-workflow = "0.10"
+# `jwks_client_rs` leaves the choice of the cryptography to the application.
+jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+jwks_client_rs = "0.6"
 pretty_assertions = "1.4"
 rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "query", "rustls"] }
+rsa = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.0"
