@@ -6,7 +6,7 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::{Object, Pool};
 use diesel_async::{AsyncMigrationHarness, AsyncPgConnection, SimpleAsyncConnection};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout};
 
 use crate::error::{Error, InvalidDatabaseUrl};
 
@@ -75,12 +75,13 @@ impl Database {
         &self,
         queries: impl AsyncFnOnce(&mut AsyncPgConnection) -> QueryResult<T>,
     ) -> Result<T, Error> {
-        let deadline = Instant::now() + self.operation_timeout;
-        let mut connection = timeout_at(deadline, self.pool.get())
+        let started_at = Instant::now();
+        let mut connection = timeout(self.operation_timeout, self.pool.get())
             .await
             .map_err(|_| Error::Timeout)??;
 
-        let outcome = timeout_at(deadline, queries(&mut connection)).await;
+        let left = self.operation_timeout.saturating_sub(started_at.elapsed());
+        let outcome = timeout(left, queries(&mut connection)).await;
         let Ok(result) = outcome else {
             // Closed instead of reused: the statement may still be running on
             // it, and would hold up the next operation.

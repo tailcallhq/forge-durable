@@ -983,3 +983,17 @@ async fn a_stopped_instance_refuses_events() {
     send().await.unwrap();
     setup.assert_state(&["resumed done", "a done"]).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn stores_a_result_without_a_time_limit() {
+    let setup = Setup::new();
+    let options = WorkerOptions {
+        store_timeout: Duration::MAX,
+        ..OPTIONS
+    };
+    setup.worker_with(options, pending());
+    setup.start(run("a")).await;
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["a at 0s"]);
+    setup.assert_state(&["a done"]).await;
+}

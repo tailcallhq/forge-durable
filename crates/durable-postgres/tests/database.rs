@@ -185,3 +185,15 @@ async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
     };
     postgres.commit(&program(), commit).await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_can_have_no_time_limit() {
+    let limits = Limits {
+        operation_timeout: Duration::MAX,
+        ..LIMITS
+    };
+    let postgres = Postgres::new(&url(), limits).unwrap();
+    postgres.migrate().await.unwrap();
+    let id = Uuid::new_v4().to_string();
+    assert_eq!(create(&postgres, &id).await.unwrap(), Outcome::Applied);
+}
