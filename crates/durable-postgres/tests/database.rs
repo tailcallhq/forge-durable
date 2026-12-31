@@ -6,7 +6,8 @@ use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    Cause, Commit, Instance, InstanceId, OrgId, Outcome, Owner, ProgramId, Storage, UserId,
+    AttemptUse, Cause, Commit, Instance, InstanceId, NewTask, OrgId, Outcome, Owner, ProgramId,
+    Storage, UserId,
 };
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -109,14 +110,74 @@ async fn a_slow_operation_is_limited_and_its_connection_is_replaced() {
     assert_eq!(outcome, Outcome::Applied);
 }
 
-async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
-    let owner = Owner {
-        org_id: OrgId::new("org".into()).unwrap(),
-        user_id: UserId::new("user".into()).unwrap(),
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_can_be_renewed_while_the_result_waits_for_the_instance() {
+    let limits = Limits {
+        max_connections: 2,
+        ..LIMITS
     };
-    let id = InstanceId::new(id.into()).unwrap();
+    let postgres = Postgres::new(&url(), limits).unwrap();
+    postgres.migrate().await.unwrap();
+    let id = Uuid::new_v4().to_string();
+    let program = ProgramId::new(format!("test-{id}")).unwrap();
+    let task = NewTask {
+        id: Uuid::new_v4(),
+        command: "0".into(),
+        delay: Duration::ZERO,
+        max_attempts: None,
+    };
     let commit = Commit {
-        instance: Instance { owner, id },
+        instance: instance(&id),
+        base: None,
+        state: "0".into(),
+        tasks: vec![task],
+        cause: Cause::Unnamed,
+    };
+    postgres.commit(&program, commit).await.unwrap();
+    let minute = Duration::from_secs(60);
+    let claimed = postgres.claim(&program, 1, 1, minute).await.unwrap();
+    let lease = claimed[0].lease();
+
+    let mut other = AsyncPgConnection::establish(&url()).await.unwrap();
+    let lock = format!("SELECT FROM durable.instances WHERE id = '{id}' FOR UPDATE");
+    for statement in ["BEGIN", &lock] {
+        let query = diesel::sql_query(statement);
+        query.execute(&mut other).await.unwrap();
+    }
+    let snapshot = postgres.load(&program, &instance(&id)).await.unwrap();
+    let result = Commit {
+        instance: instance(&id),
+        base: Some(snapshot.unwrap().version),
+        state: "1".into(),
+        tasks: Vec::new(),
+        cause: Cause::Task(lease),
+    };
+    let renew = async {
+        // Long enough for the commit to wait for the lock.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let renewal = postgres.reschedule(lease, minute, AttemptUse::Continues);
+        let renewed = tokio::time::timeout(Duration::from_secs(2), renewal).await;
+        let rollback = diesel::sql_query("ROLLBACK");
+        rollback.execute(&mut other).await.unwrap();
+        renewed.expect("the renewal had to wait").unwrap()
+    };
+    let (outcome, renewed) = tokio::join!(postgres.commit(&program, result), renew);
+    assert_eq!((outcome.unwrap(), renewed), (Outcome::Applied, true));
+}
+
+fn instance(id: &str) -> Instance {
+    Instance {
+        owner: Owner {
+            org_id: OrgId::new("org".into()).unwrap(),
+            user_id: UserId::new("user".into()).unwrap(),
+        },
+        id: InstanceId::new(id.into()).unwrap(),
+    }
+}
+
+async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
+    let commit = Commit {
+        instance: instance(id),
         base: None,
         state: "0".into(),
         tasks: Vec::new(),

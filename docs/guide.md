@@ -5,7 +5,7 @@ The [README](../README.md) has an example to start from.
 ## How it works
 
 1. `Engine` loads the state of the instance, calls `update`, and commits the new state together with one task per command. If another event got there first, the commit is refused and it starts over from the new state.
-2. A `Worker` claims tasks that are due and leases them. It renews the lease while the handler runs, so a command can take hours.
+2. A `Worker` claims tasks that are due and leases them. It renews the lease until the result is stored, so a command can take hours.
 3. The events that the handler dispatches go through step 1 in order, while it still runs. The commit that removes the task also applies the events that are left when the handler returns.
 
 If a process dies, its leases end and other workers take over. After a restart, that can be many tasks at once. `takeover_interval` and `takeover_jitter` in `WorkerOptions` spread them out, so that they do not all call the same service at the same moment. New tasks, and retries after an error, do not wait for them. Each worker keeps its own pace, so several workers together take over faster. Any number of processes can send events and run workers.

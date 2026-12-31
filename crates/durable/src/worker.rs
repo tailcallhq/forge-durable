@@ -22,8 +22,8 @@ pub struct WorkerOptions {
     /// How many commands this worker runs at once.
     #[builder(default = NonZeroUsize::new(10).unwrap())]
     pub concurrency: NonZeroUsize,
-    /// How long after a crash another worker takes over. A running command keeps
-    /// renewing its lease, so it can take longer than this.
+    /// How long after a crash another worker takes over. A command keeps renewing its
+    /// lease until its result is stored, so it can take longer than this.
     #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
     /// How many times it renews a lease in the time that the lease lasts. With more, it
@@ -61,8 +61,8 @@ pub struct WorkerOptions {
     /// How many events it applies in one commit while their handler still runs.
     #[builder(default = NonZeroUsize::new(100).unwrap())]
     pub max_event_batch: NonZeroUsize,
-    /// How long it tries to store the result of a task. Once the lease has ended,
-    /// another worker may repeat the task anyway.
+    /// How long it tries to store the result of a task. If it cannot renew the lease
+    /// meanwhile, another worker may repeat the task anyway.
     #[builder(default = Duration::from_secs(30))]
     pub store_timeout: Duration,
     /// The wait before it tries again to store a result.
@@ -186,10 +186,11 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
+        let mut held = Box::pin(self.hold(task.lease(), lease_end, stops));
         let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
         if task.attempt > max_attempts {
             let event = self.engine.program().failed(command, Failure::Interrupted);
-            return self.finish(task, &[event]).await;
+            return self.finish(task, &[event], held).await;
         }
 
         let (ctx, events) = Context::channel();
@@ -203,24 +204,26 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         let performed = tokio::select! {
             biased;
             performed = self.perform(task, handled, events) => performed?,
-            () = self.hold(task.lease(), lease_end, stops) => None,
+            () = &mut held => None,
         };
         let Some((result, last_events)) = performed else {
             tracing::warn!(task = %task.id, "dropped a task that was stopped or lost its lease");
             return Ok(());
         };
         match result {
-            Ok(()) => self.finish(task, &last_events).await,
+            Ok(()) => self.finish(task, &last_events, held).await,
             Err(error) => {
                 log_error(task, &error, "an attempt at a task failed");
                 if task.attempt < max_attempts {
+                    // A renewal must not wait with a connection that this needs.
+                    drop(held);
                     let delay = self.backoff(task.attempt);
                     return self.reschedule(task, delay, AttemptUse::Counts).await;
                 }
                 let failure = Failure::Failed(error.to_string());
                 let command = serde_json::from_str(&task.command).map_err(Error::Decode)?;
                 let event = self.engine.program().failed(command, failure);
-                self.finish(task, &[event]).await
+                self.finish(task, &[event], held).await
             }
         }
     }
@@ -299,11 +302,21 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     }
 
     /// Applies the events and removes the task. Repeating is safe, as a stored result
-    /// ends the lease.
-    async fn finish(&self, task: &ClaimedTask, events: &[P::Event]) -> Result<(), Error<S::Error>> {
-        let cause = Cause::Task(task.lease());
-        self.store(task, events, cause).await?;
-        Ok(())
+    /// ends the lease. Keeps the lease meanwhile, or another worker repeats a command
+    /// that is done. Goes on without it, as maybe no one has claimed the task yet.
+    async fn finish(
+        &self,
+        task: &ClaimedTask,
+        events: &[P::Event],
+        held: impl Future<Output = ()>,
+    ) -> Result<(), Error<S::Error>> {
+        let mut stored = pin!(self.store(task, events, Cause::Task(task.lease())));
+        tokio::select! {
+            biased;
+            stored = &mut stored => return stored.map(|_| ()),
+            () = held => {}
+        }
+        stored.await.map(|_| ())
     }
 
     /// Tries for a while, so that a short outage does not throw away work that is done.

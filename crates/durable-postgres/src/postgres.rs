@@ -202,7 +202,8 @@ fn key<'a>(program: &'a ProgramId, instance: &'a Instance) -> Key<'a> {
 }
 
 /// Changes the instance before its tasks, as a stop does, so that they cannot deadlock.
-/// Fails with [`RollbackTransaction`] if the lease turns out to be lost.
+/// A lock on the task while it waits for the instance would also hold up the renewal of
+/// the lease. Fails with [`RollbackTransaction`] if the lease turns out to be lost.
 async fn write(
     c: &mut AsyncPgConnection,
     program: &ProgramId,
