@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use durable::{
     AttemptUse, ClaimedTask, Commit, Instance, Lease, Outcome, ProgramId, Snapshot, Storage,
@@ -41,10 +41,6 @@ impl JsonFile {
 
 impl Storage for JsonFile {
     type Error = Error;
-
-    async fn now(&self) -> Result<SystemTime, Error> {
-        Ok(SystemTime::now())
-    }
 
     async fn load(
         &self,

@@ -1,10 +1,8 @@
 use std::num::NonZeroU32;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use diesel::pg::data_types::PgInterval;
-use diesel::sql_types::{
-    Array, BigInt, Bool, Interval, Nullable, Text, Timestamp, Uuid as UuidSql,
-};
+use diesel::sql_types::{Array, BigInt, Bool, Interval, Nullable, Text, Uuid as UuidSql};
 use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
@@ -34,12 +32,6 @@ impl Postgres {
     pub async fn migrate(&self) -> Result<Vec<String>, Error> {
         self.database.migrate().await
     }
-}
-
-#[derive(QueryableByName)]
-struct NowRow {
-    #[diesel(sql_type = Timestamp)]
-    now: SystemTime,
 }
 
 #[derive(QueryableByName)]
@@ -100,15 +92,6 @@ impl TryFrom<ClaimedRow> for ClaimedTask {
 
 impl Storage for Postgres {
     type Error = Error;
-
-    async fn now(&self) -> Result<SystemTime, Error> {
-        let query = sql_query(include_str!("../sql/now.sql"));
-        let row: NowRow = self
-            .database
-            .run(async |c| query.get_result(c).await)
-            .await?;
-        Ok(row.now)
-    }
 
     async fn load(
         &self,

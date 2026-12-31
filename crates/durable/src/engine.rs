@@ -99,11 +99,7 @@ impl<P: Program, S: Storage> Engine<P, S> {
                 state = next;
             }
             let cmd = Cmd::batch(cmds);
-            let is_scheduled = cmd.calls().iter().any(|call| call.schedule.is_some());
-            let now = match is_scheduled {
-                true => Some(self.storage.now().await.map_err(Error::Storage)?),
-                false => None,
-            };
+            let now = self.storage.now();
             let tasks = cmd
                 .calls()
                 .iter()
@@ -111,7 +107,7 @@ impl<P: Program, S: Storage> Engine<P, S> {
                     Ok(NewTask {
                         id: Uuid::now_v7(),
                         command: serde_json::to_string(&call.command).map_err(Error::Encode)?,
-                        delay: now.map_or(call.after, |now| call.delay(now)),
+                        delay: call.delay(now),
                         max_attempts: call.max_attempts,
                     })
                 })

@@ -13,8 +13,8 @@ use crate::{
 };
 
 /// A [`Storage`] for tests, which forgets everything when the last clone is dropped.
-/// It follows Tokio's clock, so tests can pause time. It is created at the start of
-/// 1970 in UTC, a Thursday, so the times of a [`crate::Schedule`] are always the same.
+/// Its clock starts at 1970-01-01 00:00 UTC, a Thursday, and follows Tokio's clock: a test
+/// can pause that, and move it with `tokio::time::advance`.
 #[derive(Clone)]
 pub struct Memory {
     created_at: Instant,
@@ -71,8 +71,8 @@ impl Tables {
 impl Storage for Memory {
     type Error = Infallible;
 
-    async fn now(&self) -> Result<SystemTime, Infallible> {
-        Ok(UNIX_EPOCH + self.created_at.elapsed())
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + self.created_at.elapsed()
     }
 
     async fn load(

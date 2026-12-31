@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
@@ -15,7 +16,8 @@ use crate::InvalidSchedule;
 pub struct Schedule {
     /// As it was written.
     text: String,
-    cron: Cron,
+    /// Shared, as it takes hundreds of bytes.
+    cron: Arc<Cron>,
     time_zone: Tz,
 }
 
@@ -41,7 +43,7 @@ impl Schedule {
             .map_err(|_| invalid(format!("unknown time zone {time_zone:?}")))?;
         let schedule = Self {
             text,
-            cron,
+            cron: Arc::new(cron),
             time_zone,
         };
         if schedule.next(UNIX_EPOCH).is_none() {

@@ -4,7 +4,6 @@ mod handler;
 mod program;
 
 use std::future::pending;
-use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use durable::{
@@ -15,23 +14,11 @@ use durable_json::JsonFile;
 use crate::handler::Console;
 use crate::program::{Event, Reminder};
 
-const OPTIONS: WorkerOptions = WorkerOptions {
-    concurrency: NonZeroUsize::MIN,
-    lease: Duration::from_secs(1),
-    lease_renewals: NonZeroU32::new(2).unwrap(),
+const OPTIONS: WorkerOptions = WorkerOptions::builder()
+    .lease(Duration::from_secs(1))
     // How late a reminder can be.
-    poll_interval: Duration::from_millis(100),
-    takeover_interval: Duration::ZERO,
-    takeover_jitter: Duration::ZERO,
-    max_attempts: NonZeroU32::new(3).unwrap(),
-    min_backoff: Duration::from_secs(1),
-    backoff_factor: NonZeroU32::new(2).unwrap(),
-    max_backoff: Duration::from_secs(10),
-    unreadable_delay: Duration::from_secs(10),
-    max_event_batch: NonZeroUsize::new(100).unwrap(),
-    store_timeout: Duration::from_secs(1),
-    store_retry_interval: Duration::from_millis(100),
-};
+    .poll_interval(Duration::from_millis(100))
+    .build();
 
 const LOCK_RETRY: Duration = Duration::from_millis(2);
 

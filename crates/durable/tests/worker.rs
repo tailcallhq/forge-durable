@@ -6,7 +6,7 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
     AttemptUse, ClaimedTask, Cmd, Commit, Context, Engine, Failure, Handler, Instance, InstanceId,
@@ -15,25 +15,18 @@ use durable::{
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, advance, sleep};
 use uuid::Uuid;
 
-const OPTIONS: WorkerOptions = WorkerOptions {
-    concurrency: NonZeroUsize::new(2).unwrap(),
-    lease: Duration::from_secs(30),
-    lease_renewals: NonZeroU32::new(2).unwrap(),
-    poll_interval: Duration::from_secs(1),
-    takeover_interval: Duration::ZERO,
-    takeover_jitter: Duration::ZERO,
-    max_attempts: NonZeroU32::new(4).unwrap(),
-    min_backoff: Duration::from_secs(10),
-    backoff_factor: NonZeroU32::new(2).unwrap(),
-    max_backoff: Duration::from_secs(25),
-    unreadable_delay: Duration::from_secs(40),
-    max_event_batch: NonZeroUsize::new(100).unwrap(),
-    store_timeout: Duration::from_secs(30),
-    store_retry_interval: Duration::from_secs(1),
-};
+const OPTIONS: WorkerOptions = WorkerOptions::builder()
+    .concurrency(NonZeroUsize::new(2).unwrap())
+    .takeover_interval(Duration::ZERO)
+    .takeover_jitter(Duration::ZERO)
+    .max_attempts(NonZeroU32::new(4).unwrap())
+    .min_backoff(Duration::from_secs(10))
+    .max_backoff(Duration::from_secs(25))
+    .unreadable_delay(Duration::from_secs(40))
+    .build();
 
 const ONCE: NonZeroU32 = NonZeroU32::new(1).unwrap();
 
@@ -148,8 +141,8 @@ impl Unreliable {
 impl Storage for Unreliable {
     type Error = io::Error;
 
-    async fn now(&self) -> io::Result<SystemTime> {
-        Ok(self.up()?.now().await.unwrap())
+    fn now(&self) -> SystemTime {
+        self.memory.now()
     }
 
     async fn load(&self, program: &ProgramId, instance: &Instance) -> io::Result<Option<Snapshot>> {
@@ -326,6 +319,29 @@ async fn repeats_a_command_on_a_schedule() {
     setup.start(run("tick").at_next(&every_10_seconds())).await;
     seconds(30).await;
     setup.assert_attempts(&["tick at 10s", "tick at 20s", "tick at 30s"]);
+}
+
+/// Moves the clock by hand and looks into the queue, without a worker.
+#[tokio::test(start_paused = true)]
+async fn a_scheduled_command_is_due_exactly_at_its_time() {
+    let hours = |hours: u64| Duration::from_secs(hours * 3600);
+    let millisecond = Duration::from_millis(1);
+    let setup = Setup::new();
+    let (id, storage) = (Recorder.id(), setup.engine.storage());
+    let nine = Schedule::cron("0 9 * * *", "UTC").unwrap();
+
+    // At nine o'clock, the next time is a day later.
+    for wait in [hours(9), hours(24), hours(24)] {
+        setup.start(run("backup").at_next(&nine)).await;
+        advance(wait - millisecond).await;
+        assert_eq!(storage.claim(&id, 1, 1, hours(1)).await.unwrap(), []);
+
+        advance(millisecond).await;
+        let claimed = storage.claim(&id, 1, 1, hours(1)).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(storage.finish(claimed[0].lease()).await.unwrap());
+    }
+    assert_eq!(storage.now(), UNIX_EPOCH + hours(9 + 24 + 24));
 }
 
 #[tokio::test(start_paused = true)]

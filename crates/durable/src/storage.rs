@@ -12,9 +12,11 @@ use crate::{Instance, ProgramId};
 pub trait Storage: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// What its own clock says, which also decides when a task is due. So the times of a
-    /// [`crate::Schedule`] do not depend on the clocks of the workers.
-    fn now(&self) -> impl Future<Output = Result<SystemTime, Self::Error>> + Send;
+    /// The time that a [`crate::Schedule`] counts from. Only a storage with a virtual
+    /// clock, such as [`crate::Memory`], needs its own.
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
 
     /// Returns `None` for an instance that has had no event yet.
     fn load(
