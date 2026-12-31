@@ -26,12 +26,22 @@ pub trait Storage: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Snapshot>, Self::Error>> + Send;
 
     /// Stores all of the commit, or nothing unless it is [`Outcome::Applied`]. If
-    /// several other outcomes fit, it returns any of them.
+    /// several other outcomes fit, it returns any of them. With [`Cause::Resume`], the
+    /// tasks that [`Self::stop`] holds can be claimed again.
     fn commit(
         &self,
         program: &ProgramId,
         commit: Commit,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
+
+    /// Stops the instance, as a new version, and holds its tasks until a commit with
+    /// [`Cause::Resume`]: no one can claim them. Leases end, and those tasks are due now.
+    /// Returns `false` if there is no such instance or it is stopped already.
+    fn stop(
+        &self,
+        program: &ProgramId,
+        instance: &Instance,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 
     /// Leases up to `limit` tasks that are due, longest due first, and counts an attempt
     /// for each. No one else gets them before the lease ends. Leftovers come before all
@@ -60,9 +70,10 @@ pub trait Storage: Clone + Send + Sync + 'static {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Differs for every commit to the instance.
+    /// Differs for every commit to the instance, and for every stop.
     pub version: i64,
     pub state: String,
+    pub is_stopped: bool,
 }
 
 /// The effect of one event, or of several that are applied together.
@@ -85,6 +96,11 @@ pub enum Cause {
     Named(Uuid),
     /// The commit removes this task, which must still be leased.
     Task(Lease),
+    /// This task must still be leased, and stays so: its command goes on.
+    Running(Lease),
+    /// The commit ends the stop of the instance. Every other one expects none, and the
+    /// engine sees to both.
+    Resume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +109,7 @@ pub enum Outcome {
     /// The instance no longer has the version of [`Commit::base`].
     Conflict,
     /// The [`Cause`] no longer counts: the instance already had an event with this id,
-    /// or the lease on the task is lost.
+    /// the lease on the task is lost, or the instance to resume is not stopped.
     Ignored,
 }
 
@@ -127,8 +143,9 @@ impl ClaimedTask {
     }
 }
 
-/// Held until the task is claimed again or removed, or its attempt is taken back. The
-/// attempt tells the holder from an earlier one that is still running.
+/// Held until the task is claimed again, rescheduled for another attempt, or removed, or
+/// its instance is stopped. The attempt tells the holder from an earlier one that is still
+/// running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lease {
     pub task_id: Uuid,

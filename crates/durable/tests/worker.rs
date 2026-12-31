@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
-    AttemptUse, Cause, ClaimedTask, Cmd, Commit, Context, Engine, Failure, Handler, Instance,
-    InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Schedule, Snapshot,
-    Storage, Task, UserId, Worker, WorkerOptions,
+    AttemptUse, Cause, ClaimedTask, Cmd, Commit, Context, Engine, Error, Failure, Handler,
+    Instance, InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Schedule,
+    Snapshot, Storage, Task, UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
@@ -70,6 +70,10 @@ impl Program for Recorder {
 
     fn failed(&self, command: String, failure: Failure) -> Event {
         Event::Failed(command, failure)
+    }
+
+    fn resumed(&self) -> Event {
+        Event::Done("resumed".into())
     }
 }
 
@@ -159,6 +163,10 @@ impl Storage for Unreliable {
         Ok(self.up()?.commit(program, commit).await.unwrap())
     }
 
+    async fn stop(&self, program: &ProgramId, instance: &Instance) -> io::Result<bool> {
+        Ok(self.up()?.stop(program, instance).await.unwrap())
+    }
+
     async fn claim(
         &self,
         program: &ProgramId,
@@ -215,6 +223,11 @@ impl Setup {
         };
         let worker = Worker::new(self.engine.clone(), actor, options);
         tokio::spawn(async move { worker.run(shutdown).await })
+    }
+
+    /// An engine that shares only the storage, like one in another process.
+    fn other_process(&self) -> Engine<Recorder, Unreliable> {
+        Engine::new(Recorder, self.engine.storage().clone())
     }
 
     async fn start(&self, cmd: Cmd<String>) {
@@ -828,6 +841,8 @@ impl Program for NewerRecorder {
     }
 
     fn failed(&self, _: u32, _: Failure) {}
+
+    fn resumed(&self) {}
 }
 
 #[tokio::test(start_paused = true)]
@@ -846,4 +861,125 @@ async fn leaves_a_command_that_it_cannot_read_to_another_release() {
     let claimed = claimed.await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!((claimed[0].command.as_str(), claimed[0].attempt), ("7", 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_interrupts_a_running_command_until_the_resume() {
+    let setup = Setup::new();
+    let later = run("later").after(Duration::from_secs(300));
+    setup.start(Cmd::batch([run("slow"), later])).await;
+    let worker = setup.worker(seconds(50));
+
+    seconds(50).await;
+    assert!(setup.engine.stop(&instance()).await.unwrap());
+    // It finishes what it started, so it ends at once only if the command was dropped.
+    worker.await.unwrap();
+    assert_eq!(setup.start.elapsed().as_secs(), 50);
+
+    setup.worker(pending());
+    seconds(350).await;
+    setup.assert_attempts(&["slow at 0s"]);
+    setup.assert_state(&[]).await;
+
+    assert!(setup.engine.resume(&instance()).await.unwrap());
+    setup.assert_no_tasks_left().await;
+    // The delay of the other command was over during the stop.
+    let mut attempts = setup.attempts.lock().unwrap().clone();
+    attempts.sort();
+    assert_eq!(attempts, ["later at 400s", "slow at 0s", "slow at 400s"]);
+    let expected = ["resumed done", "later done", "slow done"];
+    setup.assert_state(&expected).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_process_can_interrupt_a_command() {
+    let setup = Setup::new();
+    setup.start(run("slow")).await;
+    let worker = setup.worker(seconds(1));
+
+    seconds(5).await;
+    assert!(setup.other_process().stop(&instance()).await.unwrap());
+    // The worker notices when it renews the lease.
+    worker.await.unwrap();
+    assert_eq!(setup.start.elapsed().as_secs(), 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_command_reports_nothing_after_a_quick_resume() {
+    let setup = Setup::new();
+    setup.start(run("stream")).await;
+    // Notices nothing by itself before the command dispatches its second event.
+    let options = WorkerOptions {
+        lease: Duration::from_secs(600),
+        ..OPTIONS
+    };
+    setup.worker_with(options, pending());
+    seconds(20).await;
+
+    let other = setup.other_process();
+    assert!(other.stop(&instance()).await.unwrap());
+    assert!(other.resume(&instance()).await.unwrap());
+    setup.assert_no_tasks_left().await;
+    // The first attempt keeps its slot until its next event is refused.
+    setup.assert_attempts(&["stream at 0s", "next at 0s", "stream at 20s", "next at 50s"]);
+    let first = ["begin>next done", "next done", "resumed done"];
+    let second = ["begin>next done", "next done", "middle done", "stream done"];
+    setup.assert_state(&[&first[..], &second].concat()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_refuses_a_result_that_is_being_stored() {
+    let setup = Setup::new();
+    let storage = setup.engine.storage();
+    storage.slow_results.store(true, Ordering::Relaxed);
+    setup.worker(pending());
+    setup.start(run("a")).await;
+    seconds(10).await;
+    assert!(setup.engine.stop(&instance()).await.unwrap());
+    seconds(10).await;
+    assert!(setup.engine.resume(&instance()).await.unwrap());
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["a at 0s", "a at 20s"]);
+    setup.assert_state(&["resumed done", "a done"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_with_one_attempt_does_not_start_again_after_a_stop() {
+    let setup = Setup::new();
+    setup.start(run("slow").max_attempts(ONCE)).await;
+    setup.worker(pending());
+    seconds(5).await;
+    assert!(setup.engine.stop(&instance()).await.unwrap());
+    assert!(setup.engine.resume(&instance()).await.unwrap());
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["slow at 0s"]);
+    setup
+        .assert_state(&["resumed done", "slow Interrupted"])
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_instance_refuses_events() {
+    let setup = Setup::new();
+    let (engine, instance) = (&setup.engine, instance());
+    let send = || engine.send_once(&instance, Uuid::nil(), Event::Done("a".into()));
+
+    assert!(!engine.stop(&instance).await.unwrap());
+    assert!(!engine.resume(&instance).await.unwrap());
+    assert_eq!(engine.state(&instance).await.unwrap(), None);
+
+    setup.start(Cmd::none()).await;
+    assert!(engine.stop(&instance).await.unwrap());
+    assert!(!engine.stop(&instance).await.unwrap());
+    let refused = engine.send(&instance, Event::Done("b".into())).await;
+    assert!(matches!(refused, Err(Error::Stopped)));
+    assert!(matches!(send().await, Err(Error::Stopped)));
+
+    assert!(engine.resume(&instance).await.unwrap());
+    assert!(!engine.resume(&instance).await.unwrap());
+    // Its id was not used up by the refusal.
+    send().await.unwrap();
+    setup.assert_state(&["resumed done", "a done"]).await;
 }

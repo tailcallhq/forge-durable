@@ -27,6 +27,11 @@ pub trait Program: Send + Sync + 'static {
     /// The event for a command that used up its attempts, so that no failure is lost
     /// without the program knowing.
     fn failed(&self, command: Self::Command, failure: Failure) -> Self::Event;
+
+    /// The event that tells the program that it was interrupted, by
+    /// [`crate::Engine::stop`], and goes on now. The commands from before the stop run
+    /// again after it, so do not return them once more.
+    fn resumed(&self) -> Self::Event;
 }
 
 /// Why a command ran out of attempts.

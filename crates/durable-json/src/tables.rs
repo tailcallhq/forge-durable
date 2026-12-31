@@ -32,6 +32,9 @@ struct StoredInstance {
     key: Key,
     version: i64,
     state: Box<RawValue>,
+    /// Older files do not say.
+    #[serde(default)]
+    is_stopped: bool,
     /// Of the events that it must not take twice.
     event_ids: Vec<Uuid>,
 }
@@ -49,6 +52,10 @@ struct StoredTask {
     /// Whether `due_at` is the end of a lease. Older files do not say.
     #[serde(default)]
     leased: bool,
+    /// Whether its instance is stopped, so that no one can claim it. Older files do not
+    /// say.
+    #[serde(default)]
+    is_held: bool,
 }
 
 impl Tables {
@@ -58,6 +65,7 @@ impl Tables {
         Some(Snapshot {
             version: stored.version,
             state: stored.state.get().to_owned(),
+            is_stopped: stored.is_stopped,
         })
     }
 
@@ -70,7 +78,9 @@ impl Tables {
             Cause::Named(id) if stored.is_some_and(|s| s.event_ids.contains(&id)) => {
                 return Ok(Outcome::Ignored);
             }
-            Cause::Task(lease) if self.leased(lease).is_none() => return Ok(Outcome::Ignored),
+            Cause::Task(lease) | Cause::Running(lease) if self.leased(lease).is_none() => {
+                return Ok(Outcome::Ignored);
+            }
             _ => {}
         }
         if stored.map(|stored| stored.version) != commit.base {
@@ -89,33 +99,58 @@ impl Tables {
                     max_attempts: task.max_attempts,
                     due_at: from_now(task.delay),
                     leased: false,
+                    is_held: false,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
 
         let event_id = match commit.cause {
             Cause::Named(id) => Some(id),
-            Cause::Unnamed | Cause::Task(_) => None,
+            Cause::Unnamed | Cause::Task(_) | Cause::Running(_) | Cause::Resume => None,
         };
         if let Cause::Task(lease) = commit.cause {
             self.finish(lease);
+        }
+        if commit.cause == Cause::Resume {
+            for task in self.tasks.iter_mut().filter(|task| task.instance == key) {
+                task.is_held = false;
+            }
         }
         match index {
             Some(index) => {
                 let stored = &mut self.instances[index];
                 stored.version += 1;
                 stored.state = state;
+                stored.is_stopped = false;
                 stored.event_ids.extend(event_id);
             }
             None => self.instances.push(StoredInstance {
                 key,
                 version: 1,
                 state,
+                is_stopped: false,
                 event_ids: event_id.into_iter().collect(),
             }),
         }
         self.tasks.extend(tasks);
         Ok(Outcome::Applied)
+    }
+
+    pub fn stop(&mut self, program: &ProgramId, instance: &Instance) -> bool {
+        let key = Key::new(program, instance);
+        let mut instances = self.instances.iter_mut();
+        let Some(stored) = instances.find(|stored| stored.key == key && !stored.is_stopped) else {
+            return false;
+        };
+        stored.version += 1;
+        stored.is_stopped = true;
+        for task in self.tasks.iter_mut().filter(|task| task.instance == key) {
+            task.is_held = true;
+            if mem::take(&mut task.leased) {
+                task.due_at = from_now(Duration::ZERO);
+            }
+        }
+        true
     }
 
     pub fn claim(
@@ -129,7 +164,8 @@ impl Tables {
         let mut due: Vec<_> = self
             .tasks
             .iter_mut()
-            .filter(|task| task.instance.program == program.as_str() && task.due_at <= now)
+            .filter(|task| task.instance.program == program.as_str())
+            .filter(|task| !task.is_held && task.due_at <= now)
             .collect();
         due.sort_by_key(|task| (task.due_at, task.id));
         let (leftovers, others): (Vec<_>, Vec<_>) = due.into_iter().partition(|task| task.leased);
@@ -174,9 +210,9 @@ impl Tables {
 
     /// The index of the task, if the lease is still held.
     fn leased(&self, lease: Lease) -> Option<usize> {
-        self.tasks
-            .iter()
-            .position(|task| task.id == lease.task_id && task.attempts == lease.attempt)
+        self.tasks.iter().position(|task| {
+            task.id == lease.task_id && task.leased && task.attempts == lease.attempt
+        })
     }
 }
 

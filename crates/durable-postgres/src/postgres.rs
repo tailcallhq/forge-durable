@@ -2,7 +2,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use diesel::pg::data_types::PgInterval;
-use diesel::result::Error as DieselError;
+use diesel::result::Error::RollbackTransaction;
 use diesel::sql_types::{Array, BigInt, Bool, Interval, Nullable, Text, Uuid as UuidSql};
 use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
@@ -41,6 +41,8 @@ struct InstanceRow {
     version: i64,
     #[diesel(sql_type = Text)]
     state: String,
+    #[diesel(sql_type = Bool)]
+    is_stopped: bool,
 }
 
 #[derive(QueryableByName)]
@@ -112,6 +114,7 @@ impl Storage for Postgres {
         Ok(row.map(|row| Snapshot {
             version: row.version,
             state: row.state,
+            is_stopped: row.is_stopped,
         }))
     }
 
@@ -120,9 +123,27 @@ impl Storage for Postgres {
             .run(async |c| {
                 let written = c.transaction(async |c| write(c, program, &commit).await);
                 match written.await {
-                    Err(DieselError::RollbackTransaction) => Ok(Outcome::Ignored),
+                    Err(RollbackTransaction) => Ok(Outcome::Ignored),
                     written => written,
                 }
+            })
+            .await
+    }
+
+    async fn stop(&self, program: &ProgramId, instance: &Instance) -> Result<bool, Error> {
+        let key = key(program, instance);
+        self.database
+            .run(async |c| {
+                c.transaction(async |c| {
+                    let is_stopped = stop_instance(c, key).await?;
+                    if is_stopped {
+                        // Not one statement with the first, which may wait for a commit
+                        // and would then not see its new tasks.
+                        hold_tasks(c, key).await?;
+                    }
+                    Ok(is_stopped)
+                })
+                .await
             })
             .await
     }
@@ -180,17 +201,19 @@ fn key<'a>(program: &'a ProgramId, instance: &'a Instance) -> Key<'a> {
     (program.as_str(), org_id, user_id, instance.id.as_str())
 }
 
-/// Rolls back if the lease is lost. Touches the task only once it has the instance: while
-/// it waits for other commits to that, a lock on the task would hold up its renewal.
+/// Changes the instance before its tasks, as a stop does, so that they cannot deadlock.
+/// A lock on the task while it waits for the instance would also hold up the renewal of
+/// the lease. Fails with [`RollbackTransaction`] if the lease turns out to be lost.
 async fn write(
     c: &mut AsyncPgConnection,
     program: &ProgramId,
     commit: &Commit,
 ) -> QueryResult<Outcome> {
     let key = key(program, &commit.instance);
-    match commit.cause {
-        Cause::Named(id) if is_known_event(c, key, id).await? => return Ok(Outcome::Ignored),
-        Cause::Unnamed | Cause::Named(_) | Cause::Task(_) => {}
+    if let Cause::Named(id) = commit.cause
+        && is_known_event(c, key, id).await?
+    {
+        return Ok(Outcome::Ignored);
     }
     if !write_state(c, key, commit).await? {
         return Ok(Outcome::Conflict);
@@ -199,13 +222,56 @@ async fn write(
     match commit.cause {
         Cause::Unnamed => {}
         Cause::Named(id) => insert_event(c, key, id).await?,
-        Cause::Task(lease) if !remove_task(c, lease).await? => {
-            return Err(DieselError::RollbackTransaction);
-        }
-        Cause::Task(_) => {}
+        Cause::Task(lease) if !remove_task(c, lease).await? => return Err(RollbackTransaction),
+        Cause::Running(lease) if !lock_task(c, lease).await? => return Err(RollbackTransaction),
+        Cause::Task(_) | Cause::Running(_) => {}
+        Cause::Resume => release_tasks(c, key).await?,
     }
     insert_tasks(c, key, commit).await?;
     Ok(Outcome::Applied)
+}
+
+/// Returns `false` if there is no such instance or it is stopped already.
+async fn stop_instance(
+    c: &mut AsyncPgConnection,
+    (program, org_id, user_id, id): Key<'_>,
+) -> QueryResult<bool> {
+    let stopped = sql_query(include_str!("../sql/stop_instance.sql"))
+        .bind::<Text, _>(program)
+        .bind::<Text, _>(org_id)
+        .bind::<Text, _>(user_id)
+        .bind::<Text, _>(id)
+        .execute(c)
+        .await?;
+    Ok(stopped > 0)
+}
+
+async fn hold_tasks(
+    c: &mut AsyncPgConnection,
+    (program, org_id, user_id, instance_id): Key<'_>,
+) -> QueryResult<()> {
+    sql_query(include_str!("../sql/hold_tasks.sql"))
+        .bind::<Text, _>(program)
+        .bind::<Text, _>(org_id)
+        .bind::<Text, _>(user_id)
+        .bind::<Text, _>(instance_id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+async fn release_tasks(
+    c: &mut AsyncPgConnection,
+    (program, org_id, user_id, instance_id): Key<'_>,
+) -> QueryResult<()> {
+    sql_query(include_str!("../sql/release_tasks.sql"))
+        .bind::<Text, _>(program)
+        .bind::<Text, _>(org_id)
+        .bind::<Text, _>(user_id)
+        .bind::<Text, _>(instance_id)
+        .execute(c)
+        .await?;
+    Ok(())
 }
 
 /// Whether the instance still had the base version. Its lock on the row makes all
@@ -271,6 +337,16 @@ async fn insert_event(
         .execute(c)
         .await?;
     Ok(())
+}
+
+/// Whether the lease is still held. Until the transaction ends, no one can claim it.
+async fn lock_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<bool> {
+    let locked = sql_query(include_str!("../sql/lock_task.sql"))
+        .bind::<UuidSql, _>(lease.task_id)
+        .bind::<BigInt, _>(i64::from(lease.attempt))
+        .execute(c)
+        .await?;
+    Ok(locked > 0)
 }
 
 async fn remove_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<bool> {

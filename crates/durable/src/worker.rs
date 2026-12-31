@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use bon::Builder;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
-    AttemptUse, Cause, ClaimedTask, Context, Engine, Error, Failure, Handler, Lease, Program,
-    Storage, Task,
+    AttemptUse, Cause, ClaimedTask, Context, Engine, Error, Failure, Handler, Lease, Outcome,
+    Program, Storage, Task,
 };
 
 /// Every setting of a [`Worker`]. The builder has a default for each of them.
@@ -26,7 +27,8 @@ pub struct WorkerOptions {
     #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
     /// How many times it renews a lease in the time that the lease lasts. With more, it
-    /// keeps its tasks through more failed renewals.
+    /// keeps its tasks through more failed renewals, and notices sooner that another
+    /// process stopped the instance.
     #[builder(default = NonZeroU32::new(2).unwrap())]
     pub lease_renewals: NonZeroU32,
     /// The longest wait before it notices a task that was queued by another process,
@@ -143,6 +145,8 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         };
         let program = self.engine.program().id();
         let lease_end = Instant::now() + self.options.lease;
+        // From before the claim, so that it also sees a stop right after it.
+        let stops = self.engine.stops();
         let storage = self.engine.storage();
         let claim = storage.claim(&program, limit, max_leftovers, self.options.lease);
         match claim.await {
@@ -152,8 +156,9 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 }
                 for task in tasks {
                     let worker = self.clone();
+                    let stops = stops.clone();
                     running.spawn(async move {
-                        if let Err(error) = worker.process(&task, lease_end).await {
+                        if let Err(error) = worker.process(&task, lease_end, stops).await {
                             log_error(&task, &error, "could not store the result of a task");
                         }
                     });
@@ -165,7 +170,12 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         }
     }
 
-    async fn process(&self, task: &ClaimedTask, lease_end: Instant) -> Result<(), Error<S::Error>> {
+    async fn process(
+        &self,
+        task: &ClaimedTask,
+        lease_end: Instant,
+        stops: watch::Receiver<()>,
+    ) -> Result<(), Error<S::Error>> {
         let command = match serde_json::from_str(&task.command) {
             Ok(command) => command,
             // Probably queued by a newer release. This worker will not learn to read
@@ -176,7 +186,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
-        let mut held = Box::pin(self.hold(task.lease(), lease_end));
+        let mut held = Box::pin(self.hold(task.lease(), lease_end, stops));
         let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
         if task.attempt > max_attempts {
             let event = self.engine.program().failed(command, Failure::Interrupted);
@@ -191,13 +201,14 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             command,
         };
         let handled = self.handler.handle(&ctx, attempt);
-        let (result, last_events) = tokio::select! {
+        let performed = tokio::select! {
             biased;
             performed = self.perform(task, handled, events) => performed?,
-            () = &mut held => {
-                tracing::warn!(task = %task.id, "stopped a task whose lease was lost");
-                return Ok(());
-            }
+            () = &mut held => None,
+        };
+        let Some((result, last_events)) = performed else {
+            tracing::warn!(task = %task.id, "dropped a task that was stopped or lost its lease");
+            return Ok(());
         };
         match result {
             Ok(()) => self.finish(task, &last_events, held).await,
@@ -218,14 +229,15 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     }
 
     /// Applies the events of a handler while it runs. Returns its result with the events
-    /// that are left, which the commit that removes the task can apply. After an error
-    /// none are left, as the task may stay.
+    /// that are left for the commit that removes the task: none after an error, as the
+    /// task may stay. Returns `None` once an event is refused because the lease is lost.
     async fn perform(
         &self,
         task: &ClaimedTask,
         handled: impl Future<Output = Result<(), H::Error>>,
         mut events: UnboundedReceiver<P::Event>,
-    ) -> Result<(Result<(), H::Error>, Vec<P::Event>), Error<S::Error>> {
+    ) -> Result<Option<Performed<P, H>>, Error<S::Error>> {
+        let cause = Cause::Running(task.lease());
         let max_batch = self.options.max_event_batch.get();
         let mut handled = pin!(handled);
         let result = loop {
@@ -236,14 +248,17 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 result = &mut handled => break result,
                 _ = events.recv_many(&mut batch, max_batch) => {}
             }
-            let mut stored = pin!(self.store(task, &batch, Cause::Unnamed));
-            tokio::select! {
+            let mut stored = pin!(self.store(task, &batch, cause));
+            let (is_held, result) = tokio::select! {
                 biased;
-                result = &mut handled => {
-                    stored.await?;
-                    break result;
-                }
-                stored = &mut stored => stored?,
+                result = &mut handled => (stored.await?, Some(result)),
+                stored = &mut stored => (stored?, None),
+            };
+            if !is_held {
+                return Ok(None);
+            }
+            if let Some(result) = result {
+                break result;
             }
         };
 
@@ -252,19 +267,26 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             left.push(event);
         }
         if result.is_err() && !left.is_empty() {
-            self.store(task, &left, Cause::Unnamed).await?;
+            if !self.store(task, &left, cause).await? {
+                return Ok(None);
+            }
             left.clear();
         }
-        Ok((result, left))
+        Ok(Some((result, left)))
     }
 
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
-    /// it may be, because the storage has not answered for too long.
-    async fn hold(&self, lease: Lease, mut lease_end: Instant) {
+    /// it may be, because the storage has not answered for too long. After any stop, it
+    /// renews at once to find out whether the lease was lost by it.
+    async fn hold(&self, lease: Lease, mut lease_end: Instant, mut stops: watch::Receiver<()>) {
         // One more, so that the last renewal comes before the end of the lease.
         let parts = self.options.lease_renewals.saturating_add(1);
         loop {
-            sleep(self.options.lease / parts.get()).await;
+            tokio::select! {
+                () = sleep(self.options.lease / parts.get()) => {}
+                // Never fails, as this worker keeps the sender in its engine.
+                _ = stops.changed() => {}
+            }
             let renewed_at = Instant::now();
             let storage = self.engine.storage();
             let renewal = storage.reschedule(lease, self.options.lease, AttemptUse::Continues);
@@ -291,30 +313,32 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         let mut stored = pin!(self.store(task, events, Cause::Task(task.lease())));
         tokio::select! {
             biased;
-            stored = &mut stored => return stored,
+            stored = &mut stored => return stored.map(|_| ()),
             () = held => {}
         }
-        stored.await
+        stored.await.map(|_| ())
     }
 
     /// Tries for a while, so that a short outage does not throw away work that is done.
-    /// Without events, it only removes the task.
+    /// Without events, it only removes the task. Returns whether the lease was still held:
+    /// if not, nothing is stored.
     async fn store(
         &self,
         task: &ClaimedTask,
         events: &[P::Event],
         cause: Cause,
-    ) -> Result<(), Error<S::Error>> {
+    ) -> Result<bool, Error<S::Error>> {
         let deadline = Instant::now() + self.options.store_timeout;
         loop {
             let result = if events.is_empty() {
                 let finished = self.engine.storage().finish(task.lease());
-                finished.await.map(|_| ()).map_err(Error::Storage)
+                finished.await.map_err(Error::Storage)
             } else {
                 let applied = self.engine.apply(&task.instance, events, cause);
-                applied.await.map(|_| ())
+                applied.await.map(|outcome| outcome == Outcome::Applied)
             };
             match result {
+                Err(Error::Stopped) => return Ok(false),
                 Err(error) if Instant::now() < deadline => {
                     log_error(task, &error, "will try again to store the result of a task");
                     sleep(self.options.store_retry_interval).await;
@@ -347,6 +371,12 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         backoff.min(self.options.max_backoff)
     }
 }
+
+/// The result of a handler, with the events that are not applied yet.
+type Performed<P, H> = (
+    Result<(), <H as Handler<P>>::Error>,
+    Vec<<P as Program>::Event>,
+);
 
 /// The task of a panicked handler stays leased, so it is tried again once that ends.
 fn log_panic(ended: Result<(), tokio::task::JoinError>) {

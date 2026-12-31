@@ -17,9 +17,10 @@ If a process dies, its leases end and other workers take over. After a restart, 
 - **The last events are applied exactly once.** That holds for events that a handler dispatches right before it returns `Ok`, with no `.await` in between. A handler with a single result gets this without any effort.
 - **No failure is silent.** Once a command is out of attempts, `Program::failed` turns it into an event. `Failure::Interrupted` means that nobody knows how far the last attempt got.
 - **Commands run concurrently and in no fixed order.** To run them one after another, return the next one from the update that handles the first result.
-- **`Cmd::after` is a durable timer.** There is no way to cancel a command. Let `update` ignore an event that comes too late.
+- **`Cmd::after` is a durable timer.** There is no way to cancel a single command. Let `update` ignore an event that comes too late.
 - **`Cmd::at_next` runs a command at the next time of a `Schedule`**, a cron expression in a time zone. It runs once. To repeat it, return it again from `update`, for the result and also for `Program::failed`. So the program decides when to stop, what to do after a failure, and whether to change the schedule. Let the handler dispatch an event each time, or the chain ends.
 - **A schedule never runs the same time twice in a row, and never catches up.** The next time counts from when the result is stored, by the clock of the process that stores it, so keep the clocks of your machines in sync: one that is behind can run a quick command twice for the same time. Times that pass while the command still runs are skipped. If no worker runs, the command runs once as soon as there is one, and then follows the schedule again.
+- **`Engine::stop` interrupts an instance, and `Engine::resume` lets it go on.** See [Stop and resume](#stop-and-resume).
 - **`send_once` ignores a repeat.** Give the event an id, and retry it as often as needed. After an error from plain `send`, the event may have been stored.
 - **Instances belong to an owner**, a user within an Org. The same id of another owner is another instance, so there is no way to reach it by accident. Checking who the caller is stays the job of the caller.
 
@@ -30,6 +31,24 @@ A new release must be able to read the states and commands that are stored, so g
 Nothing removes instances or the event ids of `send_once` yet. A worker reports problems through `tracing`, so its binary has to install a subscriber.
 
 `WorkerOptions::builder()` has every setting of a worker, each with a default. Set only what your service needs to change. The settings of a store, such as the timeouts of Postgres, are arguments of that store.
+
+## Stop and resume
+
+`engine.stop(&instance)` interrupts one instance of any program, from any process. Once it returns:
+
+- No command of the instance starts, no timer goes off and nothing is retried. This survives a restart.
+- No event is applied. `send` and `send_once` fail with `Error::Stopped`, and `send_once` can use the same id again later. Events of a command that still runs are dropped.
+- Commands that run are dropped at their next `.await`. A worker on a clone of the engine that stops the instance does this at once. Every other worker does it when it next renews the lease: with the default options, within 10 seconds. More `lease_renewals` or a shorter `lease` make that sooner. A handler that blocks its thread, or work that it spawned elsewhere, goes on.
+
+Side effects that already happened stay. The state stays too, and `Engine::state` still returns it.
+
+`engine.resume(&instance)` tells the program that it was interrupted: it applies the event of `Program::resumed`. The same commit lets the commands go on, so do not return them from `update` again:
+
+- A command that ran at the stop starts over, with the same `Task::id`. As after a crash, the interrupted attempt counts. If it was the last one, `Program::failed` gets `Failure::Interrupted`.
+- A delay went on during the stop. If it is over, the command runs at once.
+- After a quick resume, the new attempt can start while a worker in another process has not noticed the stop yet and still runs the old one. Nothing that the old one dispatches is applied, but its side effects can overlap, so make them idempotent by `Task::id`.
+
+Both return `false` if there was nothing to do, so repeat them after an error. Every process that can reach the storage can stop every instance in it, whichever process started it. Whether a caller may do so is for your application to check, as for events.
 
 ## Use it with Postgres
 

@@ -40,12 +40,14 @@ struct Runs {
     max: usize,
     /// In milliseconds since 1970.
     at: Vec<u64>,
+    resumed: usize,
 }
 
 #[derive(Clone)]
 enum Event {
     Scheduled { schedule: Schedule, max: usize },
     Ran { at: u64 },
+    Resumed,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +69,11 @@ impl Program for Clockwork {
                 runs.max = max;
             }
             Event::Ran { at } => runs.at.push(at),
+            // The next run from before the stop is still queued.
+            Event::Resumed => {
+                runs.resumed += 1;
+                return (Cmd::none(), runs);
+            }
         }
         let cmd = match &runs.schedule {
             Some(schedule) if runs.at.len() < runs.max => Cmd::run(Tick).at_next(schedule),
@@ -77,6 +84,10 @@ impl Program for Clockwork {
 
     fn failed(&self, _: Tick, failure: Failure) -> Event {
         unreachable!("no run fails: {failure:?}")
+    }
+
+    fn resumed(&self) -> Event {
+        Event::Resumed
     }
 }
 
@@ -173,6 +184,7 @@ every_storage! {
     runs_once_for_each_time_and_stops_at_its_limit
     goes_on_with_another_worker
     keeps_the_schedules_of_users_apart
+    does_not_run_while_stopped
 }
 
 fn engine<S: Storage>(storage: S) -> Engine<Clockwork, S> {
@@ -209,4 +221,20 @@ async fn keeps_the_schedules_of_users_apart<S: Storage>(engine: Engine<Clockwork
     schedule(&engine, "bob", 1).await;
     assert_eq!(work(&engine, "ada", 2).await.at.len(), 2);
     assert_eq!(work(&engine, "bob", 1).await.at.len(), 1);
+}
+
+async fn does_not_run_while_stopped<S: Storage>(engine: Engine<Clockwork, S>) {
+    schedule(&engine, "ada", 3).await;
+    work(&engine, "ada", 1).await;
+    assert!(engine.stop(&instance("ada")).await.unwrap());
+    let stopped = engine.state(&instance("ada")).await.unwrap();
+
+    // Bob's schedule takes long enough for more runs of Ada's.
+    schedule(&engine, "bob", 3).await;
+    work(&engine, "bob", 3).await;
+    assert_eq!(engine.state(&instance("ada")).await.unwrap(), stopped);
+
+    assert!(engine.resume(&instance("ada")).await.unwrap());
+    let runs = work(&engine, "ada", 3).await;
+    assert_eq!((runs.at.len(), runs.resumed), (3, 1));
 }
