@@ -33,6 +33,7 @@ pub enum Event {
     Picked(u32),
     Left,
     Exited,
+    Resumed,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +92,10 @@ impl Program for GuessNumber {
 
     fn failed(&self, _: Command, _: Failure) -> Event {
         Event::Left
+    }
+
+    fn resumed(&self) -> Event {
+        Event::Resumed
     }
 }
 

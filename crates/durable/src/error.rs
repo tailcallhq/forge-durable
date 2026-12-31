@@ -4,6 +4,10 @@ pub enum Error<S: std::error::Error + 'static> {
     /// After a failed commit the outcome can be unknown: see [`crate::Engine::send`].
     #[error("the durable storage failed")]
     Storage(#[source] S),
+    /// The event was not applied, as the instance is stopped: see
+    /// [`crate::Engine::stop`].
+    #[error("the instance is stopped")]
+    Stopped,
     #[error("could not encode a state or command as JSON")]
     Encode(#[source] serde_json::Error),
     /// The program's types no longer fit what an earlier release stored.

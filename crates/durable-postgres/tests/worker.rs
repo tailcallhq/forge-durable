@@ -83,6 +83,10 @@ impl Program for Squares {
     fn failed(&self, Square(n): Square, failure: Failure) -> Event {
         panic!("{n}: {failure:?}")
     }
+
+    fn resumed(&self) -> Event {
+        unreachable!("nothing stops it")
+    }
 }
 
 struct Multiply;

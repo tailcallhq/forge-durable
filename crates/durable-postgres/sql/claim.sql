@@ -6,6 +6,7 @@ WITH leftovers AS MATERIALIZED (
     FROM durable.tasks
     WHERE program = $1
       AND leased
+      AND NOT is_held
       AND due_at <= now()
     ORDER BY due_at, id
     LIMIT LEAST($2, $3)
@@ -15,6 +16,7 @@ WITH leftovers AS MATERIALIZED (
     FROM durable.tasks
     WHERE program = $1
       AND NOT leased
+      AND NOT is_held
       AND due_at <= now()
     ORDER BY due_at, id
     LIMIT $2 - (SELECT count(*) FROM leftovers)

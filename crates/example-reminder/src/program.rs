@@ -16,6 +16,7 @@ pub enum Event {
     Started,
     Shown,
     Missed,
+    Resumed,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,6 +37,8 @@ impl Program for Reminder {
         match event {
             // The next reminder of an earlier start is still queued.
             Event::Started if state.is_running => return (Cmd::none(), state),
+            // So is the next reminder from before the stop.
+            Event::Resumed => return (Cmd::none(), state),
             Event::Started => state.is_running = true,
             Event::Shown => state.shown += 1,
             Event::Missed => {}
@@ -48,5 +51,9 @@ impl Program for Reminder {
 
     fn failed(&self, _: Command, _: Failure) -> Event {
         Event::Missed
+    }
+
+    fn resumed(&self) -> Event {
+        Event::Resumed
     }
 }

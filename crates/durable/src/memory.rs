@@ -32,6 +32,7 @@ struct Tables {
 struct StoredInstance {
     version: i64,
     state: String,
+    is_stopped: bool,
     event_ids: HashSet<Uuid>,
 }
 
@@ -44,6 +45,8 @@ struct StoredTask {
     due_at: Instant,
     /// Whether `due_at` is the end of a lease.
     leased: bool,
+    /// Whether its instance is stopped, so that no one can claim it.
+    is_held: bool,
 }
 
 impl Default for Memory {
@@ -64,7 +67,16 @@ impl Memory {
 impl Tables {
     fn leased(&mut self, lease: Lease) -> Option<&mut StoredTask> {
         let task = self.tasks.get_mut(&lease.task_id)?;
-        (task.attempts == lease.attempt).then_some(task)
+        (task.leased && task.attempts == lease.attempt).then_some(task)
+    }
+
+    fn of_instance(
+        &mut self,
+        program: &ProgramId,
+        instance: &Instance,
+    ) -> impl Iterator<Item = &mut StoredTask> {
+        let tasks = self.tasks.values_mut();
+        tasks.filter(move |task| task.program == *program && task.instance == *instance)
     }
 }
 
@@ -86,6 +98,7 @@ impl Storage for Memory {
         Ok(stored.map(|stored| Snapshot {
             version: stored.version,
             state: stored.state.clone(),
+            is_stopped: stored.is_stopped,
         }))
     }
 
@@ -98,7 +111,9 @@ impl Storage for Memory {
             Cause::Named(id) if stored.is_some_and(|i| i.event_ids.contains(&id)) => {
                 Some(Outcome::Ignored)
             }
-            Cause::Task(lease) if tables.leased(lease).is_none() => Some(Outcome::Ignored),
+            Cause::Task(lease) | Cause::Running(lease) if tables.leased(lease).is_none() => {
+                Some(Outcome::Ignored)
+            }
             _ => (version != commit.base).then_some(Outcome::Conflict),
         };
         if let Some(outcome) = refused {
@@ -109,12 +124,18 @@ impl Storage for Memory {
         stored.version += 1;
         stored.state = commit.state;
         match commit.cause {
-            Cause::Unnamed => {}
+            Cause::Unnamed | Cause::Running(_) => {}
             Cause::Named(id) => {
                 stored.event_ids.insert(id);
             }
             Cause::Task(lease) => {
                 tables.tasks.remove(&lease.task_id);
+            }
+            Cause::Resume => {
+                stored.is_stopped = false;
+                for task in tables.of_instance(program, &commit.instance) {
+                    task.is_held = false;
+                }
             }
         }
         for task in commit.tasks {
@@ -126,10 +147,29 @@ impl Storage for Memory {
                 max_attempts: task.max_attempts,
                 due_at: Instant::now() + task.delay,
                 leased: false,
+                is_held: false,
             };
             tables.tasks.insert(task.id, stored);
         }
         Ok(Outcome::Applied)
+    }
+
+    async fn stop(&self, program: &ProgramId, instance: &Instance) -> Result<bool, Infallible> {
+        let key = (program.clone(), instance.clone());
+        let mut tables = self.tables();
+        let stored = tables.instances.get_mut(&key);
+        let Some(stored) = stored.filter(|stored| !stored.is_stopped) else {
+            return Ok(false);
+        };
+        stored.version += 1;
+        stored.is_stopped = true;
+        for task in tables.of_instance(program, instance) {
+            task.is_held = true;
+            if mem::take(&mut task.leased) {
+                task.due_at = Instant::now();
+            }
+        }
+        Ok(true)
     }
 
     async fn claim(
@@ -144,7 +184,7 @@ impl Storage for Memory {
         let mut due: Vec<_> = tables
             .tasks
             .iter_mut()
-            .filter(|(_, task)| task.program == *program && task.due_at <= now)
+            .filter(|(_, task)| task.program == *program && !task.is_held && task.due_at <= now)
             .collect();
         due.sort_by_key(|(id, task)| (task.due_at, **id));
         let (leftovers, others): (Vec<_>, Vec<_>) =
