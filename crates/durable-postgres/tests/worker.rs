@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
     Cmd, Context, Engine, Failure, Handler, Instance, InstanceId, OrgId, Owner, Program, ProgramId,
     Task, UserId, Worker, WorkerOptions,
@@ -106,10 +107,13 @@ impl Handler<Squares> for Multiply {
     }
 }
 
+fn url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md")
+}
+
 async fn engine(id: &ProgramId) -> Engine<Squares, Postgres> {
-    let url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
-    let postgres = Postgres::new(&url, LIMITS).unwrap();
+    let postgres = Postgres::new(&url(), LIMITS).unwrap();
     postgres.migrate().await.unwrap();
     let id = id.clone();
     Engine::new(Squares { id }, postgres)
@@ -150,4 +154,72 @@ async fn several_workers_apply_every_result_once() {
         .expect("the workers did not finish");
     let total = (1..=30).map(|n| n * n).sum();
     assert_eq!(sum, Sum { pending: 0, total });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_worker_stores_the_result_of_a_dropped_one() {
+    let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
+    // Lives on after its worker, and its connection pool with it.
+    let ours = engine(&id).await;
+    let instance = Instance {
+        owner: Owner {
+            org_id: OrgId::new("org".into()).unwrap(),
+            user_id: UserId::new("user".into()).unwrap(),
+        },
+        id: InstanceId::new("squares".into()).unwrap(),
+    };
+    ours.send(&instance, Event::Requested(1)).await.unwrap();
+
+    // Makes the worker wait while it stores the result.
+    let mut other = AsyncPgConnection::establish(&url()).await.unwrap();
+    let lock = format!(
+        "SELECT FROM durable.instances WHERE program = '{}' FOR UPDATE",
+        id.as_str()
+    );
+    for statement in ["BEGIN", &lock] {
+        let query = diesel::sql_query(statement);
+        query.execute(&mut other).await.unwrap();
+    }
+    let worker = Worker::new(ours.clone(), Multiply, OPTIONS);
+    let running = tokio::spawn(async move { worker.run(std::future::pending()).await });
+    let storing = async {
+        let waiting = "SELECT FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+        while diesel::sql_query(waiting)
+            .execute(&mut other)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(OPTIONS.poll_interval).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), storing)
+        .await
+        .expect("the worker did not store the result");
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    let rollback = diesel::sql_query("ROLLBACK");
+    rollback.execute(&mut other).await.unwrap();
+
+    let theirs = engine(&id).await;
+    let worker = Worker::new(theirs.clone(), Multiply, OPTIONS);
+    tokio::spawn(async move { worker.run(std::future::pending()).await });
+    let stored = async {
+        // Not read through `ours`, which would reuse the connection of the dropped worker.
+        while theirs.state(&instance).await.unwrap().unwrap().pending > 0 {
+            tokio::time::sleep(OPTIONS.poll_interval).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), stored)
+        .await
+        .expect("the instance is still blocked");
+    let sum = theirs.state(&instance).await.unwrap().unwrap();
+    assert_eq!(
+        sum,
+        Sum {
+            pending: 0,
+            total: 1
+        }
+    );
+    drop(ours);
 }
