@@ -79,6 +79,10 @@ impl Program for GuessNumber {
     fn failed(&self, _: Command, _: Failure) -> Event {
         Event::Left
     }
+
+    fn resumed(&self) -> Event {
+        Event::Resumed
+    }
 }
 ```
 
@@ -140,6 +144,10 @@ A command can run more than once, for example after a crash, so make its side ef
 ```bash
 cargo run -p example-reminder
 ```
+
+## Stop and resume
+
+`engine.stop(&instance)` interrupts a running instance of any program: its commands are dropped, nothing new starts, and it refuses events. `engine.resume(&instance)` tells the program through `Program::resumed`, and lets its commands go on. The [guide](docs/guide.md#stop-and-resume) has the details.
 
 ## Stores
 

@@ -80,6 +80,11 @@ contract! {
     finishes_a_task
     concurrent_commits_apply_one_at_a_time
     concurrent_claims_share_no_task
+    an_event_of_a_running_command_needs_its_lease
+    stopping_ends_leases_and_holds_tasks
+    a_stop_refuses_commits_from_before_it
+    stops_only_one_instance
+    a_stop_wins_against_concurrent_work
 }
 
 fn program() -> ProgramId {
@@ -502,4 +507,194 @@ async fn concurrent_claims_share_no_task<S: Storage>(storage: &S, program: &Prog
     claimed.sort();
     expected.sort();
     assert_eq!(claimed, expected);
+}
+
+async fn an_event_of_a_running_command_needs_its_lease<S: Storage>(
+    storage: &S,
+    program: &ProgramId,
+) {
+    queue(storage, program, vec![task("1")]).await;
+    let first = claim_one(storage, program, Duration::ZERO).await.lease();
+    let running = async |lease, new_state: &str| {
+        let base = state(storage, program).await.map(|s| s.version);
+        let commit = Commit {
+            cause: Cause::Running(lease),
+            ..commit(base, new_state)
+        };
+        storage.commit(program, commit).await.unwrap()
+    };
+    assert_eq!(running(first, "1").await, Outcome::Applied);
+
+    let second = claim_one(storage, program, LONG).await.lease();
+    assert_eq!(running(first, "2").await, Outcome::Ignored);
+    assert_eq!(running(second, "3").await, Outcome::Applied);
+    assert!(renew(storage, second).await);
+    assert_eq!(state(storage, program).await.unwrap().state.as_str(), "3");
+}
+
+async fn resume<S: Storage>(storage: &S, program: &ProgramId, base: Option<i64>) -> Outcome {
+    let commit = Commit {
+        cause: Cause::Resume,
+        ..commit(base, "9")
+    };
+    storage.commit(program, commit).await.unwrap()
+}
+
+async fn stopping_ends_leases_and_holds_tasks<S: Storage>(storage: &S, program: &ProgramId) {
+    let instance = instance("org", "user", "1");
+    let delayed = NewTask {
+        delay: LONG,
+        ..task("2")
+    };
+    queue(storage, program, vec![task("1"), delayed]).await;
+    let running = claim_one(storage, program, LONG).await;
+
+    assert!(storage.stop(program, &instance).await.unwrap());
+    assert!(!storage.stop(program, &instance).await.unwrap());
+    let nothing = storage.claim(program, 10, 10, LONG).await.unwrap();
+    assert_eq!(nothing, Vec::new());
+
+    let stored = state(storage, program).await.unwrap();
+    let conflict = resume(storage, program, Some(stored.version + 100)).await;
+    assert_eq!(conflict, Outcome::Conflict);
+    let resumed = resume(storage, program, Some(stored.version)).await;
+    assert_eq!(resumed, Outcome::Applied);
+    assert_eq!(state(storage, program).await.unwrap().state.as_str(), "9");
+
+    // Still lost, although no one else has the task yet.
+    assert!(!renew(storage, running.lease()).await);
+    assert!(!storage.finish(running.lease()).await.unwrap());
+    let late = complete(storage, program, running.lease()).await;
+    assert_eq!(late, Outcome::Ignored);
+
+    // The delayed task keeps its delay.
+    let again = claim_one(storage, program, LONG).await;
+    let expected = ClaimedTask {
+        attempt: 2,
+        ..running
+    };
+    assert_eq!(again, expected);
+}
+
+async fn a_stop_refuses_commits_from_before_it<S: Storage>(storage: &S, program: &ProgramId) {
+    queue(storage, program, vec![task("1")]).await;
+    let lease = claim_one(storage, program, LONG).await.lease();
+    let running = state(storage, program).await.unwrap();
+    assert!(!running.is_stopped);
+
+    let instance = instance("org", "user", "1");
+    assert!(storage.stop(program, &instance).await.unwrap());
+    let stopped = state(storage, program).await.unwrap();
+    assert!(stopped.is_stopped);
+    assert_eq!(stopped.state, running.state);
+    for cause in [
+        Cause::Unnamed,
+        Cause::Named(Uuid::nil()),
+        Cause::Task(lease),
+        Cause::Running(lease),
+    ] {
+        let commit = Commit {
+            cause,
+            tasks: vec![task("2")],
+            ..commit(Some(running.version), "1")
+        };
+        let outcome = storage.commit(program, commit).await.unwrap();
+        assert_ne!(outcome, Outcome::Applied, "{cause:?}");
+    }
+    assert_eq!(state(storage, program).await.unwrap(), stopped);
+
+    let resumed = resume(storage, program, Some(stopped.version)).await;
+    assert_eq!(resumed, Outcome::Applied);
+    assert!(!state(storage, program).await.unwrap().is_stopped);
+    let released = claim_one(storage, program, LONG).await;
+    assert_eq!(released.command.as_str(), "1");
+}
+
+async fn stops_only_one_instance<S: Storage>(storage: &S, program: &ProgramId) {
+    let keys = [
+        ("org", "user", "1"),
+        ("org", "user", "2"),
+        ("org", "other", "1"),
+        ("other", "user", "1"),
+    ];
+    let instances = keys.map(|(org, user, id)| instance(org, user, id));
+    for instance in &instances {
+        let commit = Commit {
+            instance: instance.clone(),
+            tasks: vec![task("1")],
+            ..commit(None, "0")
+        };
+        storage.commit(program, commit).await.unwrap();
+    }
+    let other_program = self::program();
+    assert!(!storage.stop(&other_program, &instances[0]).await.unwrap());
+    let unknown = instance("org", "user", "3");
+    assert!(!storage.stop(program, &unknown).await.unwrap());
+
+    assert!(storage.stop(program, &instances[0]).await.unwrap());
+    let claimed = storage.claim(program, 10, 10, LONG).await.unwrap();
+    let claimed: Vec<_> = claimed.into_iter().map(|task| task.instance).collect();
+    assert_eq!(claimed, &instances[1..]);
+}
+
+/// Stops the instance while several workers complete its tasks, each of which queues the
+/// next one.
+async fn a_stop_wins_against_concurrent_work<S: Storage>(storage: &S, program: &ProgramId) {
+    let tasks = (0..8).map(|n| task(&n.to_string())).collect();
+    queue(storage, program, tasks).await;
+    let instance = instance("org", "user", "1");
+
+    for _ in 0..5 {
+        let workers = (0..4).map(|_| {
+            let (storage, program) = (storage.clone(), program.clone());
+            tokio::spawn(async move {
+                loop {
+                    let tasks = storage.claim(&program, 2, 2, LONG).await.unwrap();
+                    for task in tasks {
+                        loop {
+                            // As the engine does, before each commit.
+                            let snapshot = state(&storage, &program).await.unwrap();
+                            if snapshot.is_stopped {
+                                return;
+                            }
+                            let commit = Commit {
+                                cause: Cause::Task(task.lease()),
+                                tasks: vec![self::task("4")],
+                                ..commit(Some(snapshot.version), "1")
+                            };
+                            match storage.commit(&program, commit).await.unwrap() {
+                                Outcome::Applied => break,
+                                Outcome::Conflict | Outcome::Ignored => {}
+                            }
+                        }
+                    }
+                    if state(&storage, &program).await.unwrap().is_stopped {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        });
+        let workers: Vec<_> = workers.collect();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(storage.stop(program, &instance).await.unwrap());
+        let stopped = state(storage, program).await;
+
+        let left = storage.claim(program, 10, 10, LONG).await.unwrap();
+        assert_eq!(left, Vec::new());
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        assert_eq!(state(storage, program).await, stopped);
+        let base = stopped.map(|s| s.version);
+        assert_eq!(resume(storage, program, base).await, Outcome::Applied);
+
+        // Nothing is lost: each completed task has led to the next.
+        let tasks = storage.claim(program, 10, 10, LONG).await.unwrap();
+        assert_eq!(tasks.len(), 8);
+        for task in tasks {
+            let release = storage.reschedule(task.lease(), Duration::ZERO, AttemptUse::Unused);
+            assert!(release.await.unwrap());
+        }
+    }
 }

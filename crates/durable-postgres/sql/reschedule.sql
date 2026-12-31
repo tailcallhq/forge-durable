@@ -5,4 +5,5 @@ SET attempts = attempts - $3,
     leased = $5,
     due_at = now() + $4
 WHERE id = $1
-  AND attempts = $2;
+  AND attempts = $2
+  AND leased;

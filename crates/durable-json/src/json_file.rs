@@ -57,6 +57,12 @@ impl Storage for JsonFile {
             .await
     }
 
+    async fn stop(&self, program: &ProgramId, instance: &Instance) -> Result<bool, Error> {
+        let (program, instance) = (program.clone(), instance.clone());
+        self.update(move |tables| Ok(tables.stop(&program, &instance)))
+            .await
+    }
+
     async fn claim(
         &self,
         program: &ProgramId,
