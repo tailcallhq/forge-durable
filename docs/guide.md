@@ -26,7 +26,7 @@ If a process dies, its leases end and other workers take over. After a restart, 
 
 Every event rewrites the whole state. Keep large data, such as a transcript, elsewhere and only its id in the state.
 
-A new release must be able to read the states and commands that are stored, so give new fields a default. While a deploy runs, the old release leaves commands that it cannot read to the new one.
+A new release must be able to read the states and commands that are stored, so give new fields a default. While a deploy runs, the old release leaves commands that it cannot read to the new one. It does the same with the commands of an instance whose state it cannot read. It checks both before it starts a command, so this uses up no attempt.
 
 Nothing removes instances or the event ids of `send_once` yet. A worker reports problems through `tracing`, so its binary has to install a subscriber.
 
