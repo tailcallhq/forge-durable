@@ -3,7 +3,7 @@
 Reminds you to stretch every two seconds, by the cron expression `*/2 * * * * *`. The reminders are stored in `reminder.json` in the current directory, so it needs no database.
 
 ```bash
-cargo run -p reminder
+cargo run -p example-reminder
 ```
 
 Stop it with Ctrl-C or `kill -9`, and run it again. It goes on with the number after the last one. However long it was stopped, it shows one overdue reminder at once and then follows the schedule again.

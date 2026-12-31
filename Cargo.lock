@@ -485,6 +485,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-guess-number"
+version = "0.1.0"
+dependencies = [
+ "durable",
+ "durable-json",
+ "pretty_assertions",
+ "rand",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "example-reminder"
+version = "0.1.0"
+dependencies = [
+ "durable",
+ "durable-json",
+ "pretty_assertions",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -582,20 +609,6 @@ dependencies = [
  "heck",
  "quote",
  "syn 3.0.12",
-]
-
-[[package]]
-name = "guess-number"
-version = "0.1.0"
-dependencies = [
- "durable",
- "durable-json",
- "pretty_assertions",
- "rand",
- "serde",
- "tempfile",
- "tokio",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1022,19 +1035,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
-]
-
-[[package]]
-name = "reminder"
-version = "0.1.0"
-dependencies = [
- "durable",
- "durable-json",
- "pretty_assertions",
- "serde",
- "tempfile",
- "tokio",
- "tracing-subscriber",
 ]
 
 [[package]]
