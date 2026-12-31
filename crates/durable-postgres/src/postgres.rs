@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use diesel::pg::data_types::PgInterval;
+use diesel::result::Error as DieselError;
 use diesel::sql_types::{Array, BigInt, Bool, Interval, Nullable, Text, Uuid as UuidSql};
 use diesel::{OptionalExtension, QueryResult, QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
@@ -117,8 +118,11 @@ impl Storage for Postgres {
     async fn commit(&self, program: &ProgramId, commit: Commit) -> Result<Outcome, Error> {
         self.database
             .run(async |c| {
-                c.transaction(async |c| write(c, program, &commit).await)
-                    .await
+                let written = c.transaction(async |c| write(c, program, &commit).await);
+                match written.await {
+                    Err(DieselError::RollbackTransaction) => Ok(Outcome::Ignored),
+                    written => written,
+                }
             })
             .await
     }
@@ -176,8 +180,8 @@ fn key<'a>(program: &'a ProgramId, instance: &'a Instance) -> Key<'a> {
     (program.as_str(), org_id, user_id, instance.id.as_str())
 }
 
-/// Checks everything before it writes anything, so the caller can also end the
-/// transaction normally when the commit does not apply.
+/// Rolls back if the lease is lost. Touches the task only once it has the instance: while
+/// it waits for other commits to that, a lock on the task would hold up its renewal.
 async fn write(
     c: &mut AsyncPgConnection,
     program: &ProgramId,
@@ -185,11 +189,8 @@ async fn write(
 ) -> QueryResult<Outcome> {
     let key = key(program, &commit.instance);
     match commit.cause {
-        Cause::Unnamed => {}
         Cause::Named(id) if is_known_event(c, key, id).await? => return Ok(Outcome::Ignored),
-        Cause::Named(_) => {}
-        Cause::Task(lease) if !lock_task(c, lease).await? => return Ok(Outcome::Ignored),
-        Cause::Task(_) => {}
+        Cause::Unnamed | Cause::Named(_) | Cause::Task(_) => {}
     }
     if !write_state(c, key, commit).await? {
         return Ok(Outcome::Conflict);
@@ -198,9 +199,10 @@ async fn write(
     match commit.cause {
         Cause::Unnamed => {}
         Cause::Named(id) => insert_event(c, key, id).await?,
-        Cause::Task(lease) => {
-            remove_task(c, lease).await?;
+        Cause::Task(lease) if !remove_task(c, lease).await? => {
+            return Err(DieselError::RollbackTransaction);
         }
+        Cause::Task(_) => {}
     }
     insert_tasks(c, key, commit).await?;
     Ok(Outcome::Applied)
@@ -269,16 +271,6 @@ async fn insert_event(
         .execute(c)
         .await?;
     Ok(())
-}
-
-/// Whether the lease is still held. Until the transaction ends, no one can claim it.
-async fn lock_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<bool> {
-    let locked = sql_query(include_str!("../sql/lock_task.sql"))
-        .bind::<UuidSql, _>(lease.task_id)
-        .bind::<BigInt, _>(i64::from(lease.attempt))
-        .execute(c)
-        .await?;
-    Ok(locked > 0)
 }
 
 async fn remove_task(c: &mut AsyncPgConnection, lease: Lease) -> QueryResult<bool> {

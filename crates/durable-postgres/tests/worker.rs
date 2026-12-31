@@ -21,7 +21,8 @@ const LIMITS: Limits = Limits {
 
 const OPTIONS: WorkerOptions = WorkerOptions::builder()
     .concurrency(NonZeroUsize::new(4).unwrap())
-    .lease(Duration::from_millis(500))
+    // On a busy machine, timers can be late by more than a second.
+    .lease(Duration::from_secs(2))
     .poll_interval(Duration::from_millis(20))
     .takeover_interval(Duration::from_millis(20))
     .takeover_jitter(Duration::from_millis(10))

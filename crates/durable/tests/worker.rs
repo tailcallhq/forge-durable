@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
-    AttemptUse, ClaimedTask, Cmd, Commit, Context, Engine, Failure, Handler, Instance, InstanceId,
-    Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Schedule, Snapshot, Storage, Task,
-    UserId, Worker, WorkerOptions,
+    AttemptUse, Cause, ClaimedTask, Cmd, Commit, Context, Engine, Failure, Handler, Instance,
+    InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Schedule, Snapshot,
+    Storage, Task, UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
 use tokio::task::JoinHandle;
@@ -122,11 +122,13 @@ impl Handler<Recorder> for Actor {
     }
 }
 
-/// [`Memory`] with a switch that makes it fail.
+/// [`Memory`] with a switch that makes it fail, and one that makes it slow.
 #[derive(Clone, Default)]
 struct Unreliable {
     memory: Memory,
     down: Arc<AtomicBool>,
+    /// Whether the commit of a result takes longer than a lease.
+    slow_results: Arc<AtomicBool>,
 }
 
 impl Unreliable {
@@ -150,6 +152,10 @@ impl Storage for Unreliable {
     }
 
     async fn commit(&self, program: &ProgramId, commit: Commit) -> io::Result<Outcome> {
+        let is_result = matches!(commit.cause, Cause::Task(_));
+        if is_result && self.slow_results.load(Ordering::Relaxed) {
+            sleep(OPTIONS.lease * 3).await;
+        }
         Ok(self.up()?.commit(program, commit).await.unwrap())
     }
 
@@ -560,6 +566,19 @@ async fn a_command_can_take_longer_than_a_lease() {
     setup.assert_no_tasks_left().await;
     setup.assert_attempts(&["slow at 0s"]);
     setup.assert_state(&["slow done"]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn storing_a_result_can_take_longer_than_a_lease() {
+    let setup = Setup::new();
+    let storage = setup.engine.storage();
+    storage.slow_results.store(true, Ordering::Relaxed);
+    setup.worker(pending());
+    setup.worker(pending());
+    setup.start(run("a").max_attempts(ONCE)).await;
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["a at 0s"]);
+    setup.assert_state(&["a done"]).await;
 }
 
 #[tokio::test(start_paused = true)]
