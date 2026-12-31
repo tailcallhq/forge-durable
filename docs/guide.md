@@ -46,8 +46,9 @@ Side effects that already happened stay. The state stays too, and `Engine::state
 
 - A command that ran at the stop starts over, with the same `Task::id`. As after a crash, the interrupted attempt counts. If it was the last one, `Program::failed` gets `Failure::Interrupted`.
 - A delay went on during the stop. If it is over, the command runs at once.
+- After a quick resume, the new attempt can start while a worker in another process has not noticed the stop yet and still runs the old one. Nothing that the old one dispatches is applied, but its side effects can overlap, so make them idempotent by `Task::id`.
 
-Both return `false` if there was nothing to do, so repeat them after an error. Whether a caller may stop an instance is for your application to check, as for events.
+Both return `false` if there was nothing to do, so repeat them after an error. Every process that can reach the storage can stop every instance in it, whichever process started it. Whether a caller may do so is for your application to check, as for events.
 
 ## Use it with Postgres
 
