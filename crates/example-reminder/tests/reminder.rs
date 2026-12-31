@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 /// Reads two reminders, and then kills the program.
 async fn two_reminders(dir: &Path) -> [String; 2] {
-    let mut process = Command::new(env!("CARGO_BIN_EXE_reminder"))
+    let mut process = Command::new(env!("CARGO_BIN_EXE_example-reminder"))
         .current_dir(dir)
         .stdout(Stdio::piped())
         .kill_on_drop(true)

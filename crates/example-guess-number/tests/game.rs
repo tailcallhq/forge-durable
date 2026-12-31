@@ -17,7 +17,7 @@ struct Player {
 
 impl Player {
     fn start(dir: &Path) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_guess-number"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_example-guess-number"))
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

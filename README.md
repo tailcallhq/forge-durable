@@ -19,10 +19,10 @@ durable-postgres = { git = "https://github.com/tailcallhq/forge-durable", tag = 
 
 ## Example
 
-John De Goes's number guessing game, as a durable program. The complete code is the crate [`guess-number`](crates/guess-number/README.md):
+John De Goes's number guessing game, as a durable program. The complete code is the crate [`example-guess-number`](crates/example-guess-number/README.md):
 
 ```bash
-cargo run -p guess-number
+cargo run -p example-guess-number
 ```
 
 Kill it at any question and run it again: it asks the same question, and it still knows your name and the number.
@@ -135,10 +135,10 @@ A command can run more than once, for example after a crash, so make its side ef
 
 ## Schedules
 
-`Cmd::at_next` runs a command at the next time of a cron expression, in the time zone that you name. The program returns it again after each run, so it also decides when to stop. The crate [`reminder`](crates/reminder/README.md) is a complete example:
+`Cmd::at_next` runs a command at the next time of a cron expression, in the time zone that you name. The program returns it again after each run, so it also decides when to stop. The crate [`example-reminder`](crates/example-reminder/README.md) is a complete example:
 
 ```bash
-cargo run -p reminder
+cargo run -p example-reminder
 ```
 
 ## Stores

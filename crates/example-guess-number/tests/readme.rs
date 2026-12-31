@@ -17,7 +17,7 @@ fn the_readme_shows_this_example() {
         let is_current = sources.iter().any(|source| source.contains(code));
         assert!(
             is_current,
-            "copy this from crates/guess-number again:\n{code}"
+            "copy this from crates/example-guess-number again:\n{code}"
         );
     }
 }
