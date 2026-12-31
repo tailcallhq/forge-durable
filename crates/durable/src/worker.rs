@@ -7,7 +7,7 @@ use std::time::Duration;
 use bon::Builder;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinSet, unconstrained};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
@@ -23,7 +23,8 @@ pub struct WorkerOptions {
     #[builder(default = NonZeroUsize::new(10).unwrap())]
     pub concurrency: NonZeroUsize,
     /// How long after a crash another worker takes over. A command keeps renewing its
-    /// lease until its result is stored, so it can take longer than this.
+    /// lease until its result is stored, so it can take longer than this, but its handler
+    /// must not block its thread for that long.
     #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
     /// How many times it renews a lease in the time that the lease lasts. With more, it
@@ -186,7 +187,9 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
-        let mut held = Box::pin(self.hold(task.lease(), lease_end, stops));
+        // A handler that always has work ready uses up the budget that Tokio gives a task
+        // for each poll. What runs beside it must go on without one.
+        let mut held = Box::pin(unconstrained(self.hold(task.lease(), lease_end, stops)));
         let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
         if task.attempt > max_attempts {
             let event = self.engine.program().failed(command, Failure::Interrupted);
@@ -242,13 +245,14 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         let mut handled = pin!(handled);
         let result = loop {
             let mut batch = Vec::new();
-            // Looks at the handler first: if it is done, its last events are left.
+            // Looks at the handler first: if it is done, its last events are left. It may
+            // have used up the budget, so the rest needs none, as in `process`.
             tokio::select! {
                 biased;
                 result = &mut handled => break result,
-                _ = events.recv_many(&mut batch, max_batch) => {}
+                _ = unconstrained(events.recv_many(&mut batch, max_batch)) => {}
             }
-            let mut stored = pin!(self.store(task, &batch, cause));
+            let mut stored = pin!(unconstrained(self.store(task, &batch, cause)));
             let (is_held, result) = tokio::select! {
                 biased;
                 result = &mut handled => (stored.await?, Some(result)),
