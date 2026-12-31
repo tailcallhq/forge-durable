@@ -2,7 +2,7 @@
 //! Postgres uses `TEST_DATABASE_URL`, which the tests write to.
 
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, Memory, NewTask, OrgId,
@@ -69,6 +69,7 @@ contract! {
     keeps_owners_and_programs_apart
     claims_each_task_once_in_order
     claims_a_delayed_task_only_when_due
+    a_task_is_never_due_before_its_time
     gives_a_task_to_another_worker_when_its_lease_ends
     renewing_extends_a_lease
     reschedules_a_task
@@ -270,6 +271,22 @@ async fn claims_a_delayed_task_only_when_due<S: Storage>(storage: &S, program: &
     );
     tokio::time::sleep(delay).await;
     claim_one(storage, program, LONG).await;
+}
+
+/// So a schedule cannot run twice for the same time, which is always a full second.
+async fn a_task_is_never_due_before_its_time<S: Storage>(storage: &S, program: &ProgramId) {
+    let now = storage.now();
+    let since_1970 = now.duration_since(UNIX_EPOCH).unwrap();
+    let due_at = UNIX_EPOCH + Duration::from_secs(since_1970.as_secs() + 1);
+    let delay = due_at.duration_since(now).unwrap();
+    queue(storage, program, vec![NewTask { delay, ..task("1") }]).await;
+
+    while storage.claim(program, 1, 1, LONG).await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let claimed_at = storage.now();
+    assert!(claimed_at >= due_at);
+    assert!(claimed_at < due_at + Duration::from_secs(5));
 }
 
 async fn gives_a_task_to_another_worker_when_its_lease_ends<S: Storage>(

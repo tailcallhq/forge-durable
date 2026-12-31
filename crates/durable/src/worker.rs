@@ -4,6 +4,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bon::Builder;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout_at};
@@ -13,43 +14,57 @@ use crate::{
     Storage, Task,
 };
 
-/// Every setting of a [`Worker`], without defaults: the binary fills them in from its
-/// config.
-#[derive(Debug, Clone, Copy)]
+/// Every setting of a [`Worker`]. The builder has a default for each of them.
+#[derive(Debug, Clone, Copy, Builder)]
+#[builder(const)]
 pub struct WorkerOptions {
     /// How many commands this worker runs at once.
+    #[builder(default = NonZeroUsize::new(10).unwrap())]
     pub concurrency: NonZeroUsize,
     /// How long after a crash another worker takes over. A running command keeps
     /// renewing its lease, so it can take longer than this.
+    #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
     /// How many times it renews a lease in the time that the lease lasts. With more, it
     /// keeps its tasks through more failed renewals.
+    #[builder(default = NonZeroU32::new(2).unwrap())]
     pub lease_renewals: NonZeroU32,
     /// The longest wait before it notices a task that was queued by another process,
     /// or whose delay is over.
+    #[builder(default = Duration::from_secs(1))]
     pub poll_interval: Duration,
     /// The shortest wait between two tasks that this worker takes over because their
     /// lease ended, so that a restart does not start them all at once. It takes one at a
     /// time, and other tasks do not wait for them. Zero turns this and the jitter off.
+    #[builder(default = Duration::from_millis(100))]
     pub takeover_interval: Duration,
     /// The most that it adds to each of these waits, at random.
+    #[builder(default = Duration::from_millis(100))]
     pub takeover_jitter: Duration,
     /// Of a command that sets no maximum of its own.
+    #[builder(default = NonZeroU32::new(5).unwrap())]
     pub max_attempts: NonZeroU32,
     /// The wait after the first failed attempt.
+    #[builder(default = Duration::from_secs(1))]
     pub min_backoff: Duration,
     /// Multiplies the wait after each further failed attempt. With 1, it stays the same.
+    #[builder(default = NonZeroU32::new(2).unwrap())]
     pub backoff_factor: NonZeroU32,
+    #[builder(default = Duration::from_secs(300))]
     pub max_backoff: Duration,
     /// The wait before it looks again at a command that it cannot read, probably of a
     /// newer release.
+    #[builder(default = Duration::from_secs(60))]
     pub unreadable_delay: Duration,
     /// How many events it applies in one commit while their handler still runs.
+    #[builder(default = NonZeroUsize::new(100).unwrap())]
     pub max_event_batch: NonZeroUsize,
     /// How long it tries to store the result of a task. Once the lease has ended,
     /// another worker may repeat the task anyway.
+    #[builder(default = Duration::from_secs(30))]
     pub store_timeout: Duration,
     /// The wait before it tries again to store a result.
+    #[builder(default = Duration::from_secs(1))]
     pub store_retry_interval: Duration,
 }
 

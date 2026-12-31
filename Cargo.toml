@@ -10,7 +10,12 @@ publish = false
 [workspace.dependencies]
 durable = { path = "crates/durable" }
 durable-json = { path = "crates/durable-json" }
+durable-postgres = { path = "crates/durable-postgres" }
 
+bon = "3.11"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+croner = "5.1"
 deadpool = { version = "0.13", features = ["rt_tokio_1"] }
 # `postgres_backend` is Diesel's Postgres SQL dialect without libpq; the
 # connection itself is tokio-postgres, through diesel-async.

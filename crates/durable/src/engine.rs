@@ -98,14 +98,16 @@ impl<P: Program, S: Storage> Engine<P, S> {
                 cmds.push(cmd);
                 state = next;
             }
-            let tasks = Cmd::batch(cmds)
+            let cmd = Cmd::batch(cmds);
+            let now = self.storage.now();
+            let tasks = cmd
                 .calls()
                 .iter()
                 .map(|call| {
                     Ok(NewTask {
                         id: Uuid::now_v7(),
                         command: serde_json::to_string(&call.command).map_err(Error::Encode)?,
-                        delay: call.after,
+                        delay: call.delay(now),
                         max_attempts: call.max_attempts,
                     })
                 })

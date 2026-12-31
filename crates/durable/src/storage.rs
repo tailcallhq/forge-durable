@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use uuid::Uuid;
 
@@ -11,6 +11,12 @@ use crate::{Instance, ProgramId};
 /// on its own clock.
 pub trait Storage: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
+
+    /// The time that a [`crate::Schedule`] counts from. Only a storage with a virtual
+    /// clock, such as [`crate::Memory`], needs its own.
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
 
     /// Returns `None` for an instance that has had no event yet.
     fn load(

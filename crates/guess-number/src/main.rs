@@ -3,7 +3,7 @@
 mod handler;
 mod program;
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,25 +14,14 @@ use tokio::sync::Notify;
 use crate::handler::GameHandler;
 use crate::program::{Event, GuessNumber};
 
-const OPTIONS: WorkerOptions = WorkerOptions {
-    concurrency: NonZeroUsize::MIN,
+const OPTIONS: WorkerOptions = WorkerOptions::builder()
     // How long it takes to go on after a crash.
-    lease: Duration::from_secs(1),
-    lease_renewals: NonZeroU32::new(2).unwrap(),
-    poll_interval: Duration::from_millis(100),
-    // Only one command runs at once, so there is nothing to spread out.
-    takeover_interval: Duration::ZERO,
-    takeover_jitter: Duration::ZERO,
+    .lease(Duration::from_secs(1))
+    .poll_interval(Duration::from_millis(100))
     // You can leave the game and come back as often as you like.
-    max_attempts: NonZeroU32::MAX,
-    min_backoff: Duration::from_secs(1),
-    backoff_factor: NonZeroU32::new(2).unwrap(),
-    max_backoff: Duration::from_secs(10),
-    unreadable_delay: Duration::from_secs(10),
-    max_event_batch: NonZeroUsize::new(100).unwrap(),
-    store_timeout: Duration::from_secs(1),
-    store_retry_interval: Duration::from_millis(100),
-};
+    .max_attempts(NonZeroU32::MAX)
+    .max_backoff(Duration::from_secs(10))
+    .build();
 
 const LOCK_RETRY: Duration = Duration::from_millis(2);
 
