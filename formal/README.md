@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `459e96cc1166e9371227bb99e7b58feaebf3b55d`, with the change to `Worker::hold` that came together with this line.
+The models match commit `7e7b579ad156a99dae0b4ab3bddbadf6e4d75b69`.
 
 ## Run them
 
@@ -143,6 +143,7 @@ It has one command and one other claimer, clocks that run at the same speed, and
 | `OkIsStored` | an event that `send_once` confirmed is in the state |
 | `SendEnds` | `send_once`, tried again, ends at some point, whatever was dropped before |
 | `StopHolds`, `ResumeHolds` | once `stop` or `resume` has returned, with `true` or `false`, the instance is stopped or not, until the same caller calls one of them again |
+| `StopFreezes` | once `stop` has returned, and until that caller calls again, no event of `send_once` and no result is applied, also none of a call that was dropped before |
 
 | Config | Bounds |
 |---|---|
@@ -151,8 +152,9 @@ It has one command and one other claimer, clocks that run at the same speed, and
 | `cancel-live` | `SendEnds` only: 2 senders, 1 worker, no stops, 2 drops in all |
 | `cancel-nodrop` | `cancel` without drops |
 | `cancel-late-resume`, `cancel-late-stop` | `StopHolds` or `ResumeHolds` only: 1 sender, 1 worker, 1 dropped transaction at a time |
+| `cancel-freeze` | `StopFreezes` only, with the same bounds |
 
-Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `StopHolds` says nothing about a `stop` that found no instance: the first event can still be on its way, and there is no row to wait for. `SendEnds` assumes that Postgres ends a transaction after its connection is closed.
+Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `StopHolds` and `StopFreezes` say nothing about a `stop` that found no instance: the first event can still be on its way, and there is no row to wait for. `SendEnds` assumes that Postgres ends a transaction after its connection is closed.
 
 ### `events.tla`: the events of a handler, and shutdown
 
@@ -204,7 +206,7 @@ A run, and the number of tasks sent in it, has no limit. There is no clock, so a
 
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `lease-break-fullpart` is `hold` as it was when it always slept the same time: after a slow call, it slept past the end of the lease without another renewal. `cancel-break-stopearly` and `cancel-break-resumeearly` are `stop` and `resume` as they were before they waited for a call that gave up: each could return `false`, and then the `COMMIT` of the earlier one took effect. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `lease-break-fullpart` is `hold` as it was when it always slept the same time: after a slow call, it slept past the end of the lease without another renewal. `cancel-break-stopearly` and `cancel-break-resumeearly` are `stop` and `resume` as they were before they waited for a call that gave up: each could return `false`, and then the `COMMIT` of the earlier one took effect. In `cancel-break-stopversion`, `stop` keeps the version of the instance, so a call that loaded the state before it is still applied after it. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
 
 ## Known counterexamples
 
