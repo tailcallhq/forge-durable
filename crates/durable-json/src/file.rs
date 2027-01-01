@@ -17,16 +17,16 @@ pub async fn read(path: &Path) -> Result<Tables, Error> {
     decode(&read_text(path).await?)
 }
 
-/// Applies a change while no one else can, in this process or another. Must run in a
-/// task of its own: if it is dropped halfway, the lock stays until the process ends.
+/// Applies a change under the lock of [`lock`], and then releases it. Must run in a task
+/// of its own: if it is dropped halfway, the lock stays until the process ends.
 pub async fn update<T>(
     path: &Path,
-    lock_retry: Duration,
+    lock: std::fs::File,
     change: impl FnOnce(&mut Tables) -> Result<T, Error>,
 ) -> Result<T, Error> {
     // Not released when dropped halfway, as when the runtime shuts down: a write that
     // Tokio has started goes on, and must not meet the write of the next one.
-    let lock = ManuallyDrop::new(lock(path, lock_retry).await?);
+    let lock = ManuallyDrop::new(lock);
     let result = update_locked(path, change).await;
     drop(ManuallyDrop::into_inner(lock));
     result
@@ -34,7 +34,7 @@ pub async fn update<T>(
 
 /// Locks a file of its own, because replacing the locked file would lose the lock. The
 /// system releases it when the file closes, also after a crash.
-async fn lock(path: &Path, retry: Duration) -> io::Result<std::fs::File> {
+pub async fn lock(path: &Path, retry: Duration) -> io::Result<std::fs::File> {
     // Tokio's own file has no locks.
     let file = File::create(beside(path, ".lock")).await?.into_std().await;
     loop {

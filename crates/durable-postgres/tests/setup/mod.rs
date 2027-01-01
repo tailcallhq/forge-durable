@@ -507,7 +507,7 @@ pub struct BusyStop {
 /// One execution of a [`Setup`].
 struct Run<S> {
     storage: S,
-    /// The version before the last change of each instance.
+    /// The version of each instance before its last applied commit or its last stop.
     previous: HashMap<Instance, Option<i64>>,
     /// Of every claimed task, in order.
     leases: Vec<Lease>,
@@ -561,9 +561,7 @@ impl<S: Storage> Run<S> {
             Operation::Stop(instance) => {
                 let version = self.version(program, &instance).await;
                 let stopped = self.storage.stop(program, &instance).await.unwrap();
-                if stopped {
-                    self.previous.insert(instance, version);
-                }
+                self.previous.insert(instance, version);
                 Reply::Done(stopped)
             }
             Operation::Claim {

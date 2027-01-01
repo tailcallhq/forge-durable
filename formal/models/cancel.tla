@@ -45,14 +45,18 @@ Call(o, k) ==
                               pc |-> IF k = "stop" THEN "inst" ELSE "load"]]
   /\ said' = IF o \in Control THEN "nothing" ELSE said
   /\ UNCHANGED <<db, ilock, tlock, own, sentOk, drops>>
-\* engine.rs, apply: load.sql takes no lock, so it does not wait for a transaction that ends the stop.
+\* engine.rs, apply: load.sql takes no lock, so it can miss a stop that is under way. A resume of an
+\* instance that is not stopped therefore commits the unchanged state (`is_current`, here "check").
+\* The break "resumeearly" trusts what it loaded instead.
 Load(o) ==
   /\ op[o].pc = "load" /\ o \in Live
-  /\ IF op[o].k = "resume" /\ Break = "waits" THEN ilock = None ELSE TRUE
   /\ IF (op[o].k = "resume") = stopped
      THEN /\ op' = [op EXCEPT ![o].fresh = TRUE, ![o].pc = IF op[o].k = "send" THEN "known" ELSE "inst"]
           /\ UNCHANGED said
-     ELSE /\ op' = [op EXCEPT ![o] = Idle]    \* Error::Stopped, or `false` from resume
+     ELSE IF op[o].k = "resume" /\ ex /\ Break # "resumeearly"
+     THEN /\ op' = [op EXCEPT ![o].fresh = TRUE, ![o].k = "check", ![o].pc = "inst"]
+          /\ UNCHANGED said
+     ELSE /\ op' = [op EXCEPT ![o] = Idle]    \* Error::Stopped, or there is no instance to resume
           /\ said' = IF op[o].k = "resume" /\ ex THEN "running" ELSE said
   /\ UNCHANGED <<db, ilock, tlock, own, sentOk, drops>>
 \* postgres.rs, write: known_event.sql, the first statement for Cause::Named.
@@ -62,23 +66,26 @@ Known(o) ==
      THEN End(o) /\ sentOk' = (sentOk \/ o \in Live)
      ELSE op' = [op EXCEPT ![o].pc = "inst"] /\ UNCHANGED <<ilock, tlock, sentOk>>
   /\ UNCHANGED <<db, own, said, drops>>
-\* stop_instance.sql. A row that is stopped, or is not there, does not match, so it waits for no lock.
-\* Repaired ("waits"): it locks the row whether or not it is stopped.
+\* lock_instance.sql, stop_instance.sql. It locks the row whether or not it is stopped, and makes a new
+\* version, but holds the tasks only if it was not. The break "stopearly" does not wait for the lock of
+\* a row that is stopped.
 StopInst(o) ==
   /\ op[o].pc = "inst" /\ op[o].k = "stop"
-  /\ (ex /\ (~stopped \/ Break = "waits")) => ilock = None
-  /\ IF ex /\ ~stopped
-     THEN ilock' = o /\ op' = [op EXCEPT ![o].pc = "rest"] /\ UNCHANGED <<tlock, said>>
+  /\ IF ex /\ (~stopped \/ Break # "stopearly")
+     THEN /\ ilock = None /\ ilock' = o
+          /\ op' = [op EXCEPT ![o].pc = IF stopped THEN "ready" ELSE "rest"]
+          /\ UNCHANGED <<tlock, said>>
      ELSE End(o) /\ said' = IF o \in Control /\ ex THEN "stopped" ELSE said
   /\ UNCHANGED <<db, own, sentOk, drops>>
 \* update_instance.sql, insert_instance.sql: also the first event waits for another first one.
 WriteInst(o) ==
   /\ op[o].pc = "inst" /\ op[o].k # "stop"
   /\ \/ /\ ~op[o].fresh                        \* Outcome::Conflict: `apply` starts over
-        /\ op' = [op EXCEPT ![o] = IF o \in Live THEN [@ EXCEPT !.pc = "load"] ELSE Idle]
+        /\ op' = [op EXCEPT ![o] =
+             IF o \in Live THEN [@ EXCEPT !.pc = "load", !.k = IF @ = "check" THEN "resume" ELSE @] ELSE Idle]
         /\ UNCHANGED <<ex, sent, result, ilock>>
      \/ /\ op[o].fresh /\ ilock = None
-        /\ op' = [op EXCEPT ![o].pc = "rest"]
+        /\ op' = [op EXCEPT ![o].pc = IF op[o].k = "check" THEN "ready" ELSE "rest"]
         /\ IF Break = "autocommit"            \* each statement is a transaction of its own
            THEN /\ ex' = TRUE /\ UNCHANGED ilock
                 /\ sent' = IF op[o].k = "send" THEN More(sent) ELSE sent
@@ -116,7 +123,7 @@ Commit(o) == LET k == op[o].k  split == Break = "autocommit"  ends == k \in {"st
 Answer(o) ==
   /\ op[o].pc = "answer" /\ op' = [op EXCEPT ![o] = Idle]
   /\ sentOk' = (sentOk \/ op[o].k = "send")
-  /\ said' = CASE op[o].k = "stop" -> "stopped" [] op[o].k = "resume" -> "running" [] OTHER -> said
+  /\ said' = CASE op[o].k = "stop" -> "stopped" [] op[o].k \in {"resume", "check"} -> "running" [] OTHER -> said
   /\ UNCHANGED <<db, ilock, tlock, own, drops>>
 
 \* ---- calls that are dropped or time out ----
@@ -161,7 +168,8 @@ Once == sent <= 1 /\ result <= 1
 NoHalf == known = (sent > 0) /\ (result > 0 => task = "gone")
 \* What `send_once` confirmed is stored.
 OkIsStored == sentOk => sent = 1
-\* After `stop` has returned, whether `true` or `false`, and until `Control` calls again.
+\* After `stop` has returned, whether `true` or `false`, and until `Control` calls again. Not if it found
+\* no instance: the COMMIT of a first event can still be on its way, and there is no row to lock.
 StopHolds == said = "stopped" => stopped
 ResumeHolds == said = "running" => ~stopped
 \* `send_once`, tried again, ends at some point, whatever was dropped before. No stops here.

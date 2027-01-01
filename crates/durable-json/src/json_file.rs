@@ -31,9 +31,12 @@ impl JsonFile {
         &self,
         change: impl FnOnce(&mut Tables) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let (path, lock_retry) = (self.path.clone(), self.lock_retry);
+        let path = self.path.clone();
+        // Not in the task: a caller that gives up while it waits must not change anything
+        // later, when another call may have returned already.
+        let lock = file::lock(&path, self.lock_retry).await?;
         // A task goes on when the caller is dropped, so no change stops halfway.
-        tokio::spawn(async move { file::update(&path, lock_retry, change).await })
+        tokio::spawn(async move { file::update(&path, lock, change).await })
             .await
             .expect("a change does not panic")
     }

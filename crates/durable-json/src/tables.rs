@@ -139,11 +139,13 @@ impl Tables {
     pub fn stop(&mut self, program: &ProgramId, instance: &Instance) -> bool {
         let key = Key::new(program, instance);
         let mut instances = self.instances.iter_mut();
-        let Some(stored) = instances.find(|stored| stored.key == key && !stored.is_stopped) else {
+        let Some(stored) = instances.find(|stored| stored.key == key) else {
             return false;
         };
         stored.version += 1;
-        stored.is_stopped = true;
+        if mem::replace(&mut stored.is_stopped, true) {
+            return false;
+        }
         for task in self.tasks.iter_mut().filter(|task| task.instance == key) {
             task.is_held = true;
             if mem::take(&mut task.leased) {

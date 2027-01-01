@@ -117,7 +117,12 @@ impl<P: Program, S: Storage> Engine<P, S> {
             // A stop after this makes the commit conflict, as it changes the version.
             let is_stopped = snapshot.as_ref().is_some_and(|s| s.is_stopped);
             match cause {
-                Cause::Resume if !is_stopped => return Ok(Outcome::Ignored),
+                Cause::Resume if !is_stopped => {
+                    if self.is_current(instance, snapshot).await? {
+                        return Ok(Outcome::Ignored);
+                    }
+                    continue;
+                }
                 Cause::Resume => {}
                 _ if is_stopped => return Err(Error::Stopped),
                 _ => {}
@@ -172,6 +177,33 @@ impl<P: Program, S: Storage> Engine<P, S> {
             }
             return Ok(outcome);
         }
+    }
+
+    /// Whether the instance still is as it was loaded. A load can miss a stop that is under
+    /// way, whose caller may have given up. A commit cannot, so this makes one that changes
+    /// nothing but the version.
+    async fn is_current(
+        &self,
+        instance: &Instance,
+        snapshot: Option<Snapshot>,
+    ) -> Result<bool, Error<S::Error>> {
+        // Without an instance, there is nothing to stop.
+        let Some(snapshot) = snapshot else {
+            return Ok(true);
+        };
+        let unchanged = Commit {
+            instance: instance.clone(),
+            base: Some(snapshot.version),
+            state: snapshot.state,
+            tasks: Vec::new(),
+            cause: Cause::Unnamed,
+        };
+        let outcome = self
+            .storage
+            .commit(&self.program.id(), unchanged)
+            .await
+            .map_err(Error::Storage)?;
+        Ok(outcome == Outcome::Applied)
     }
 
     async fn load(&self, instance: &Instance) -> Result<Option<Snapshot>, Error<S::Error>> {
