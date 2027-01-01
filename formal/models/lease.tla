@@ -11,59 +11,68 @@ CONSTANTS L,     \* lease
           D,     \* longest call of claim or reschedule, until its answer or error
           Stops, \* whether stops of other instances on this engine wake hold early
           Mode   \* "code", or broken on purpose: "nodeadline" and "notimeout" (hold does not
-                 \* notice the end of the lease while it sleeps or renews), "fromanswer"
+                 \* notice the end of the lease while it sleeps or renews), "fromanswer",
+                 \* "fullpart" (hold sleeps as long after a slow call as after a quick one)
 
 VARIABLES pc,    \* claiming, sleep, renew (in hold, while the handler runs), or dropped
           db,    \* ticks until due_at of the lease in the database
           loc,   \* ticks until leased_at + lease, by which the worker goes: lease_end below
           nap,   \* ticks left of the sleep in hold
+          due,   \* renewals that hold still sends before lease_end, without those after a stop
           age,   \* ticks since the call was sent
           ran,   \* what the statement of this call did: "no" (not yet), "yes", "refused"
           late,  \* a renewal whose caller gave up may still reach the database
           taken, \* another worker has claimed the task
           over   \* ticks that the handler has run since lease_end
-vars == <<pc, db, loc, nap, age, ran, late, taken, over>>
+vars == <<pc, db, loc, nap, due, age, ran, late, taken, over>>
 
-Nap == L \div (R + 1)
+\* hold as it was: it always sleeps the same time, however many renewals it has sent
+FullPart == Mode \in {"nodeadline", "fullpart"}
+Nap(left, n) == IF FullPart THEN L \div (R + 1) ELSE left \div (n + 1)
 Down(n) == IF n > 0 THEN n - 1 ELSE 0
 Running == pc \in {"sleep", "renew"}
 
-Init == /\ pc = "claiming" /\ db = 0 /\ loc = L /\ nap = 0 /\ age = 0 /\ ran = "no"
-        /\ late = FALSE /\ taken = FALSE /\ over = 0
+Init == /\ pc = "claiming" /\ db = 0 /\ loc = L /\ nap = 0 /\ due = R /\ age = 0
+        /\ ran = "no" /\ late = FALSE /\ taken = FALSE /\ over = 0
+
+\* The top of the loop in hold, with `left` ticks of the lease and n renewals due
+Loop(left, n) == /\ IF Mode # "nodeadline" /\ left = 0
+                    THEN pc' = "dropped" /\ nap' = 0
+                    ELSE pc' = "sleep" /\ nap' = Nap(left, n)
+                 /\ due' = n /\ age' = 0 /\ ran' = "no"
 
 \* claim.sql
 ClaimRuns == /\ pc = "claiming" /\ ran = "no" /\ ran' = "yes" /\ db' = L
-             /\ UNCHANGED <<pc, loc, nap, age, late, taken, over>>
+             /\ UNCHANGED <<pc, loc, nap, due, age, late, taken, over>>
 \* Worker::start gets the tasks. process polls hold first, which returns at once if the lease is over, and
 \* else begins with a sleep. Then process reads the state (check_state) and polls the handler. Here the
 \* handler runs at once, as after a quick read: a slow one only starts it later.
 ClaimAnswer == /\ pc = "claiming" /\ ran = "yes"
-               /\ IF Mode # "nodeadline" /\ loc = 0
-                  THEN pc' = "dropped" /\ nap' = 0
-                  ELSE pc' = "sleep" /\ nap' = Nap
-               /\ age' = 0 /\ ran' = "no"
+               /\ Loop(loc, R)
                /\ UNCHANGED <<db, loc, late, taken, over>>
 
 \* hold: the sleep is over, or stops.changed() after a stop of any instance
-Wake == /\ pc = "sleep" /\ (nap = 0 \/ Stops) /\ pc' = "renew" /\ nap' = 0 /\ age' = 0 /\ ran' = "no"
+Wake == /\ pc = "sleep"
+        /\ \/ nap = 0 /\ (due > 0 \/ FullPart) /\ due' = Down(due)
+           \/ Stops /\ UNCHANGED due
+        /\ pc' = "renew" /\ nap' = 0 /\ age' = 0 /\ ran' = "no"
         /\ UNCHANGED <<db, loc, late, taken, over>>
 \* reschedule.sql with AttemptUse::Continues
 RenewalRuns == /\ pc = "renew" /\ ran = "no"
                /\ IF taken THEN ran' = "refused" /\ UNCHANGED db ELSE ran' = "yes" /\ db' = L
-               /\ UNCHANGED <<pc, loc, nap, age, late, taken, over>>
+               /\ UNCHANGED <<pc, loc, nap, due, age, late, taken, over>>
 \* hold: Ok((renewed_at, Ok(true))). timeout looks at the call first, so also at lease_end.
-Renewed == /\ pc = "renew" /\ ran = "yes" /\ pc' = "sleep" /\ nap' = Nap
-           /\ loc' = (IF Mode = "fromanswer" THEN L ELSE L - age)
-           /\ over' = 0 /\ age' = 0 /\ ran' = "no"
-           /\ UNCHANGED <<db, late, taken>>
+Renewed == /\ pc = "renew" /\ ran = "yes"
+           /\ loc' = (IF Mode = "fromanswer" THEN L ELSE L - age) /\ Loop(loc', R)
+           /\ over' = 0 /\ UNCHANGED <<db, late, taken>>
 Drop == /\ pc' = "dropped" /\ nap' = 0 /\ age' = 0 /\ ran' = "no" /\ over' = 0
         /\ late' = (late \/ (pc = "renew" /\ ran = "no"))
-        /\ UNCHANGED <<db, loc, taken>>
+        /\ UNCHANGED <<db, loc, due, taken>>
 Refused == pc = "renew" /\ ran = "refused" /\ Drop      \* hold: Ok((_, Ok(false)))
 \* hold: an error, also after the statement ran. Sleeps again if lease_end is not reached.
 Failed == /\ pc = "renew"
           /\ IF loc = 0 THEN Drop
-             ELSE /\ pc' = "sleep" /\ nap' = Nap /\ age' = 0 /\ ran' = "no"
+             ELSE /\ Loop(loc, due)
                   /\ late' = (late \/ ran = "no")
                   /\ UNCHANGED <<db, loc, taken, over>>
 \* hold: the timeout, during the renewal or the sleep before it
@@ -71,7 +80,7 @@ TimedOut == pc = "renew" /\ loc = 0 /\ Mode # "notimeout" /\ Drop
 Deadline == pc = "sleep" /\ loc = 0 /\ Mode # "nodeadline" /\ Drop
 
 LateRuns == /\ late /\ late' = FALSE /\ db' = (IF taken THEN db ELSE L)
-            /\ UNCHANGED <<pc, loc, nap, age, ran, taken, over>>
+            /\ UNCHANGED <<pc, loc, nap, due, age, ran, taken, over>>
 
 \* What the worker does at once, before time goes on
 Urgent == \/ pc = "sleep" /\ (nap = 0 \/ (Mode # "nodeadline" /\ loc = 0))
@@ -79,12 +88,12 @@ Urgent == \/ pc = "sleep" /\ (nap = 0 \/ (Mode # "nodeadline" /\ loc = 0))
           \/ pc \in {"claiming", "renew"} /\ age = D
 \* claim.sql of another worker, which then starts the command, or reports it as interrupted
 TakeOver == /\ ~taken /\ db = 0 /\ ~Urgent /\ (pc = "claiming" => ran = "yes") /\ taken' = TRUE
-            /\ UNCHANGED <<pc, db, loc, nap, age, ran, late, over>>
+            /\ UNCHANGED <<pc, db, loc, nap, due, age, ran, late, over>>
 Tick == /\ ~Urgent /\ pc # "dropped"
         /\ db' = Down(db) /\ loc' = Down(loc) /\ nap' = Down(nap)
         /\ age' = (IF pc = "sleep" THEN 0 ELSE age + 1)
         /\ over' = (IF Running /\ loc = 0 THEN (IF over > L THEN over ELSE over + 1) ELSE 0)
-        /\ UNCHANGED <<pc, ran, late, taken>>
+        /\ UNCHANGED <<pc, due, ran, late, taken>>
 
 Next == \/ ClaimRuns \/ ClaimAnswer \/ Wake \/ RenewalRuns \/ Renewed \/ Refused \/ Failed
         \/ TimedOut \/ Deadline \/ LateRuns \/ TakeOver \/ Tick
@@ -96,6 +105,8 @@ LocalIsSafe == Running /\ ~taken => loc <= db
 NoOverrun == over = 0
 \* No one else claims the task while its handler runs.
 NoOverlap == ~(Running /\ taken)
+\* A lease ends in a sleep only once hold has sent all its renewals, not while there is time for one.
+RenewsInTime == pc = "sleep" /\ loc = 0 => due = 0
 \* Must fail, to show that a lease does end while hold sleeps.
 NeverEndsAsleep == ~(pc = "sleep" /\ loc = 0)
 =============================================================================

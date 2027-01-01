@@ -4,7 +4,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Of a whole operation: getting a connection plus the queries. Migrations do
-    /// not have this limit.
+    /// not have this limit. Keep it at a third of `WorkerOptions::lease` or less, or a
+    /// worker can lose a lease to a single slow call.
     pub operation_timeout: Duration,
     /// Of each single step of getting a connection. It does not bound the
     /// total: the pool checks idle connections one after another.
