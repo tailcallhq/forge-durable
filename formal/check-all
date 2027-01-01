@@ -1,22 +1,21 @@
 #!/bin/sh
 # Runs the checks and compares how each one ends with what is expected: formal/check-all [quick] [<part>/<parts>]
-# `quick` leaves out the longer ones. `2/8` runs the second of 8 parts, as CI does.
+# `quick` leaves out the longer ones. `2/4` runs the second of 4 parts, as CI does.
 # Exits with 0 only if all end as expected.
 # The output of each check, with its counterexample, is in formal/.cache/results.
 set -u
 here=$(cd "$(dirname "$0")" && pwd) || exit 2
 out=$here/.cache/results
 mkdir -p "$out" || exit 2
-bad=0 quick=no part=1 parts=1 seen=0 ran=0
+bad=0 part=1 parts=1 seen=0 ran=0
 
-for arg; do
-  case $arg in
-    quick) quick=yes ;;
-    *[!0-9/]* | */*/* | /* | */) echo "unknown argument: $arg" >&2; exit 2 ;;
-    */*) part=${arg%/*} parts=${arg#*/} ;;
-    *) echo "unknown argument: $arg" >&2; exit 2 ;;
-  esac
-done
+share=${1:-1/1}
+[ "$share" != quick ] || share=${2:-1/1}
+case $share in
+  *[!0-9/]* | */*/* | /* | */) echo "unknown argument: $share" >&2; exit 2 ;;
+  */*) part=${share%/*} parts=${share#*/} ;;
+  *) echo "unknown argument: $share" >&2; exit 2 ;;
+esac
 [ "$part" -ge 1 ] && [ "$part" -le "$parts" ] || { echo "no such part: $part/$parts" >&2; exit 2; }
 
 # Deals the checks out to the parts in turn, so that the longer ones at the end are spread.
@@ -117,7 +116,7 @@ check wake wake-break-nomin PollBound
 # Must fail, to show that a wait as long as the bound is reached.
 check wake wake-reach NeverPolls
 
-if [ $quick = no ]; then
+if [ "${1:-}" != quick ]; then
   compare_views
   check durable view-two holds
   check durable live holds
