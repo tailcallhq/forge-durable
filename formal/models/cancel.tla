@@ -117,7 +117,7 @@ Commit(o) == LET k == op[o].k  split == Break = "autocommit"  ends == k \in {"st
   /\ own' = IF ends THEN [w \in Workers |-> FALSE] ELSE own
   /\ op' = [p \in Slots |->
        IF p = o THEN (IF o \in Live THEN [op[o] EXCEPT !.pc = "answer"] ELSE Idle)
-       ELSE [op[p] EXCEPT !.fresh = FALSE, !.own = @ /\ ~ends]]
+       ELSE [op[p] EXCEPT !.fresh = @ /\ k = "stop" /\ Break = "stopversion", !.own = @ /\ ~ends]]
   /\ ilock' = Free(ilock, o) /\ tlock' = Free(tlock, o)
   /\ UNCHANGED <<sentOk, said, drops>>
 Answer(o) ==
@@ -172,6 +172,9 @@ OkIsStored == sentOk => sent = 1
 \* no instance: the COMMIT of a first event can still be on its way, and there is no row to lock.
 StopHolds == said = "stopped" => stopped
 ResumeHolds == said = "running" => ~stopped
+\* Once `stop` has returned, no event and no result is applied, also none of a call that was dropped.
+\* The break "stopversion" lets `stop` keep the version, so a call that loaded before it does not conflict.
+StopFreezes == [][said = "stopped" /\ said' = "stopped" => UNCHANGED <<sent, result>>]_vars
 \* `send_once`, tried again, ends at some point, whatever was dropped before. No stops here.
 SendEnds == <>sentOk
 \* Must fail, to show that a call waits for a transaction that no one waits for.
