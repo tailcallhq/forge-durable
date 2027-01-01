@@ -189,9 +189,10 @@ Crash(x) ==
   /\ UNCHANGED <<version, stopped, state, task, op, stops, ledger, starts, bad>>
 
 ----------------------------------------------------------------------------
-\* Engine::stop, Postgres::stop, stop_instance.sql, hold_tasks.sql.
+\* Engine::stop, Postgres::stop, lock_instance.sql, stop_instance.sql, hold_tasks.sql. Also of an
+\* instance that is stopped already, which changes only the version.
 Stop ==
-  /\ version > 0 /\ ~stopped /\ stops < MaxStops
+  /\ version > 0 /\ stops < MaxStops
   /\ stopped' = TRUE /\ stops' = stops + 1
   /\ version' = IF "stopversion" \in Break THEN version ELSE version + 1
   /\ task' = [t \in Tasks |->

@@ -17,6 +17,7 @@ If a process dies, its leases end and other workers take over. After a restart, 
 - **The last events are applied exactly once.** That holds for events that a handler dispatches right before it returns `Ok`, with no `.await` in between. A handler with a single result gets this without any effort.
 - **No failure is silent.** Once a command is out of attempts, `Program::failed` turns it into an event. `Failure::Interrupted` means that nobody knows how far the last attempt got.
 - **A handler must not block its thread.** The worker renews the lease, applies events and notices a stop only when the handler gives up its thread at an `.await`. A handler that computes or calls blocking code for longer than the lease, with no `.await`, loses it: the command can start again while the first attempt still runs, and the result of the first is lost. With `Cmd::max_attempts(1)`, the program gets `Failure::Interrupted` instead. Move such work to `tokio::task::spawn_blocking` and await it, or call `tokio::task::yield_now().await` often. Awaiting Tokio's channels, sockets and timers often is enough, also if they are always ready. A future of another library may never give up the thread while it is ready, so call `yield_now` there too.
+- **A command is dropped when its lease cannot be renewed.** If the storage does not answer until the lease ends, the worker drops the handler at its next `.await`, and the command can start again elsewhere. Two things can go on beside the new attempt: work that the handler moved to `spawn_blocking`, and for a short time the handler itself, if its process was frozen for longer than the lease.
 - **Commands run concurrently and in no fixed order.** To run them one after another, return the next one from the update that handles the first result.
 - **`Cmd::after` is a durable timer.** There is no way to cancel a single command. Let `update` ignore an event that comes too late.
 - **`Cmd::at_next` runs a command at the next time of a `Schedule`**, a cron expression in a time zone. It runs once. To repeat it, return it again from `update`, for the result and also for `Program::failed`. So the program decides when to stop, what to do after a failure, and whether to change the schedule. Let the handler dispatch an event each time, or the chain ends.
@@ -49,7 +50,7 @@ Side effects that already happened stay. The state stays too, and `Engine::state
 - A delay went on during the stop. If it is over, the command runs at once.
 - After a quick resume, the new attempt can start while a worker in another process has not noticed the stop yet and still runs the old one. Nothing that the old one dispatches is applied, but its side effects can overlap, so make them idempotent by `Task::id`.
 
-Both return `false` if there was nothing to do, so repeat them after an error. Every process that can reach the storage can stop every instance in it, whichever process started it. Whether a caller may do so is for your application to check, as for events.
+Both return `false` if there was nothing to do, so repeat them after an error. If a call fails with a timeout, or you drop it, it may still take effect, but not after a later `stop` or `resume` of the instance has returned. So the last call that returned counts, also if it returned `false`. Every process that can reach the storage can stop every instance in it, whichever process started it. Whether a caller may do so is for your application to check, as for events.
 
 ## Use it with Postgres
 
@@ -69,7 +70,7 @@ Every change rewrites the whole file, so it gets slower as the file grows. Use P
 
 ## Use another storage
 
-Implement `durable::Storage`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's clock, also for schedules: pause it, move it with `tokio::time::advance`, and look at what happened. `crates/verify` runs whole programs against every storage.
+Implement `durable::Storage`, whose methods say what they must do. A caller can give up on any call. A `commit` or `stop` that it gave up on must not take effect after a later one for the same instance has returned, so let the later one wait for it or make it conflict. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's clock, also for schedules: pause it, move it with `tokio::time::advance`, and look at what happened. `crates/verify` runs whole programs against every storage.
 
 ## Develop
 

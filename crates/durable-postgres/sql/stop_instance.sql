@@ -6,5 +6,4 @@ SET version = version + 1,
 WHERE program = $1
   AND org_id = $2
   AND user_id = $3
-  AND id = $4
-  AND NOT is_stopped;
+  AND id = $4;

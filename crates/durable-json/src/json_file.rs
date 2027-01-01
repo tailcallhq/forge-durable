@@ -35,7 +35,9 @@ impl JsonFile {
         change: impl FnOnce(&mut Tables) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let path = self.path.clone();
-        // Not in the blocking call, which a shutdown would wait for.
+        // Not in the blocking call, which a shutdown would wait for. And a caller that gives
+        // up while it waits must not change anything later, when another call may have
+        // returned already.
         let lock = file::lock(&path, self.lock_retry).await?;
         // Releases the lock in any case: when it ends, or when a shutdown drops it unstarted.
         unblock(move || file::update(&path, lock, change)).await
