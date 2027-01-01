@@ -2,8 +2,7 @@ id: lib-only-star-exports
 language: Rust
 severity: error
 files:
-  - crates/durable/src/lib.rs
-  - crates/durable-json/src/lib.rs
+  - crates/*/src/lib.rs
 message: This lib.rs may only declare modules and re-export them with a star.
 note: |
   Allowed are `mod x;` and, for a module declared here, `pub use x::*;`, with

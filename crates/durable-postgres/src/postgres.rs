@@ -12,8 +12,9 @@ use durable::{
 };
 use uuid::Uuid;
 
-use crate::database::{Database, Limits};
+use crate::database::Database;
 use crate::error::{Error, InvalidDatabaseUrl};
+use crate::limits::Limits;
 
 /// A [`Storage`] with a connection pool of its own, which its clones share.
 #[derive(Clone)]
