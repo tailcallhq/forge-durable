@@ -89,6 +89,18 @@ check wake wake-break-nomin PollBound
 # Must fail, to show that a wait as long as the bound is reached.
 check wake wake-reach NeverPolls
 
+check locks locks-small holds
+check locks locks-jobs2 holds
+check locks locks-pool1 holds
+check locks locks-pool2 holds
+check locks locks-break-taskfirst NoStuck
+check locks locks-break-keepheld NoStuck
+check locks locks-break-staysopen NoStuck
+check locks locks-break-onestatement StopReachesAll
+# Must fail, to show that these waits happen.
+check locks locks-reach-row NeverWaitsForRow
+check locks locks-reach-dropped NeverWaitsForDropped
+
 if [ "${1:-}" != quick ]; then
   compare_views
   check durable view-two holds
@@ -99,5 +111,7 @@ if [ "${1:-}" != quick ]; then
   check wake wake-longpace holds
   check wake wake-two holds
   check wake wake-conc2 holds
+  check locks locks-callers2 holds
+  check locks locks-insts2 holds
 fi
 exit $bad

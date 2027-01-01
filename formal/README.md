@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `6a6c6bbba0a21335af1aeb2b03ba49ce4d19aceb`. CI does not run them.
+The models match commit `d98135f57af8385838484fb65621869073ecf380`. CI does not run them.
 
 ## Run them
 
@@ -22,7 +22,7 @@ On a machine that was busy with other builds, `quick` took 8 minutes, and the lo
 
 ## What is modelled
 
-One call of `Storage` is one atomic step in all three models.
+One call of `Storage` is one atomic step in the first three models. `locks.tla` looks inside the calls of Postgres.
 
 ### `durable.tla`: the tasks of one instance
 
@@ -81,9 +81,34 @@ The loop of `Worker::run`, with times as small countdowns. So a run, and the num
 
 Bounds: 1 worker and 2 tasks; 3 tasks and 2 slots in `wake-conc2`; 2 workers on two engines in `wake-two`, without pacing. Two workers with pacing are too many states for the time limit and are not checked. A failed claim starts a new wait, and so does one that fills the last slot if claims take time. It relies on Tokio's documented promise that a `Notified` gets `notify_waiters` from its creation on.
 
+### `locks.tla`: row locks of Postgres and the connection pool
+
+A commit and a `stop` as single SQL statements with row locks. A caller can give up at any point: its connection is closed, which frees its place in the pool, while Postgres may still wait for a lock in that transaction.
+
+| Property | Meaning |
+|---|---|
+| `NoStuck` | every operation waits, in the end, only for one that can go on: no deadlock of rows and connections |
+| `RenewalNotHeldUp` | no one waits for an instance while holding the lock on a task, which a renewal may need |
+| `StopReachesAll` | after each commit, all tasks of a stopped instance are held, and no others |
+| `StopEndsLeases`, `OneHolder` | no lease on a task of a stopped instance, and at most one for each task |
+
+| Config | Bounds |
+|---|---|
+| `locks-small` | 1 instance, 2 tasks, 1 running command, 1 caller that sends, stops or resumes |
+| `locks-jobs2` | the same with 2 running commands |
+| `locks-pool1`, `locks-pool2` | `locks-jobs2` with 1 or 2 connections for all of them; the others have enough |
+| `locks-callers2` | `locks-jobs2` with 2 callers |
+| `locks-insts2` | 2 instances, 3 tasks, 2 running commands, 1 caller, no renewal that holds a lock |
+
+All have at most one dropped transaction that holds locks, and one new task in a commit. A run, and the number of stops, drops and takeovers in it, has no limit.
+
+- A call with a single statement is one atomic step, as it never waits while it holds a lock. Renewals that hold a row for a while are modelled apart. That is an argument, not a check.
+- A lease can be taken over at any time, which allows more than the code does.
+- It leaves out starvation, timeouts of a lease while its renewal waits, the first commit of an instance, and the ids of `send_once`.
+
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction.
 
 ## Known counterexamples
 
@@ -97,11 +122,11 @@ If a fix makes one of them hold, change its line in `check-all` to `holds`.
 ## What is left out
 
 - Real lengths of leases, backoff and delays, and clocks that differ.
-- The inside of a call of `Storage`: locks, isolation levels, deadlocks, the connection pool, a transaction that stays open.
+- The inside of a call of `Storage`, except for what `locks.tla` has. Isolation levels other than the default of Postgres, and locks that are not on rows.
 - The stores themselves, schedules, migrations, files, and stored data that cannot be read. Only `attempts.tla` has a command that cannot be read.
 - Handlers that block their thread, or that go on elsewhere after they are dropped, and how Tokio shares time within a task.
 - A panic in `update` or a handler, several commands from one event, and a handler that ends without an event.
-- Shutdown, and several instances or owners.
+- Shutdown, and several owners. Only `locks.tla` has several instances.
 
 ## When the code changes
 
