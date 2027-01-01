@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `6a3f9701ebe0f507cfdf02f85b37c5cab7818727`.
+The models match commit `409fc3072162bc2028fe4c1ca5b83279d6f7021c`.
 
 ## Run them
 
@@ -119,16 +119,14 @@ All have at most one dropped transaction that holds locks, and one new task in a
 | Property | Meaning |
 |---|---|
 | `LocalIsSafe` | the worker never expects its lease to end later than the database does |
-| `OverrunBound` | the handler goes on for at most `lease / (lease_renewals + 1)` after the end of its lease |
-| `NoOverlap` | no other worker claims the task while its handler runs: see the known counterexamples |
+| `NoOverrun` | the handler does not go on after the end of its lease |
+| `NoOverlap` | no other worker claims the task while its handler runs |
 
 | Config | Bounds |
 |---|---|
 | `lease` | a lease of 9 ticks, 2 renewals, calls of up to 10 ticks |
 | `lease-more` | 12 ticks, 5 renewals, calls of up to 13 |
 | `lease-long` | 30 ticks, 2 renewals, calls of up to 31 |
-| `lease-quick` | `NoOverlap` holds if calls take no time and no stop wakes `hold` early |
-| `lease-deadline`, `lease-deadline-long` | `NoOverlap` holds for a changed `hold`, which also drops the handler when the lease ends during its sleep |
 
 It has one command and one other claimer, clocks that run at the same speed, and a worker that reacts to a timer at once. At most one renewal that the worker gave up on can still reach the database. It leaves out a stop or resume of this instance, and what happens once the handler has ended.
 
@@ -204,20 +202,19 @@ A run, and the number of tasks sent in it, has no limit. There is no clock, so a
 
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a handler goes on for as long as `OverrunBound` allows, and `cancel-reach` that a call waits for a dropped transaction. `events-reach` shows that a command can start after `shutdown` is complete, if its claim was already under way.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
 
 ## Known counterexamples
 
-Six stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
+Five stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
 
 - **`MidOnce` (`mid-once.cfg`): an event that a running command dispatched can be applied twice within one attempt.** The commit is stored but its answer is lost, so the worker commits the event again. Without a fault it holds (`mid-no-fault.cfg`). `events-repeat.cfg` shows the same. The last events of a command are not affected.
 - **`NoStartWhileStopped` (`no-start.cfg`): a command can start after `Engine::stop` has returned.** A worker claims the task, the instance is stopped, and then the handler starts. Nothing that it dispatches is applied, but its side effects happen until the worker notices the stop.
-- **`NoOverlap` (`lease-overlap.cfg`): a command can start again while its handler still runs.** A renewal fails after a while, and `hold` sleeps past the end of the lease before it looks again. Another worker claims the task meanwhile. `lease-overlap-stop.cfg` gets there with quick errors, if a stop of another instance wakes `hold` in between; only the first was tested against the library.
 - **`StopHolds` (`cancel-late-resume.cfg`): an instance can go on after `Engine::stop` has returned `false`.** A `resume` is dropped or times out while its `COMMIT` is on its way. `stop` still sees the old row, which is stopped, so it returns `false` without waiting for that transaction. Then the `COMMIT` takes effect.
 - **`ResumeHolds` (`cancel-late-stop.cfg`): an instance can be stopped after `Engine::resume` has returned `false`.** The same with a dropped `stop`: `resume` reads the old row, which is not stopped.
 - **`NotOvertaken` (`fair-overtaken.cfg`): a task waits for leftovers that became due after it.** A claim takes a leftover first, whenever the pace allows one. If handlers take longer than that wait and all slots are in use, each slot that gets free can go to a leftover. The wait ends, as attempts are limited. With attempts that do not count, it may never end (`fair-break-starve.cfg`).
 
-A seventh one is about a single late statement, and a test of the lease check in the stores showed it too:
+A sixth one is about a single late statement, and a test of the lease check in the stores showed it too:
 
 - **`NoLateRenewal` (`attempts-late-renewal.cfg`): a late renewal of an earlier holder can renew the lease of a later one.** A worker drops its renewal and gives the attempt back, the next claim gets the same number, and only then the renewal reaches the database. It sets the end of the lease to one `lease` of the earlier holder from then on, and changes nothing else. The renewal would have to be on its way for longer than `unreadable_delay`, 60 seconds by default.
 
