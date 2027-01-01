@@ -2,6 +2,8 @@
 
 use std::fmt::Debug;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use diesel::QueryableByName;
@@ -13,6 +15,9 @@ use durable::{
 };
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
@@ -177,6 +182,19 @@ impl Database {
         self.claim().await.unwrap().remove(0)
     }
 
+    /// Starts many operations at once, and waits until all have failed.
+    async fn create_many_until_timeout(&self) {
+        let mut operations = JoinSet::new();
+        for _ in 0..20 {
+            let other = Self {
+                postgres: self.postgres.clone(),
+                ..self.another_process()
+            };
+            operations.spawn(async move { other.create_until_timeout().await });
+        }
+        operations.join_all().await;
+    }
+
     async fn claim(&self) -> Result<Vec<ClaimedTask>, Error> {
         self.postgres.claim(&self.program, 1, 1, MINUTE).await
     }
@@ -260,6 +278,40 @@ impl Transaction {
     async fn roll_back(mut self) {
         let rollback = diesel::sql_query("ROLLBACK");
         rollback.execute(&mut self.connection).await.unwrap();
+    }
+}
+
+/// Forwards connections to Postgres, each after a delay.
+struct SlowProxy {
+    url: String,
+    /// The connections that it got so far.
+    opened: Arc<AtomicUsize>,
+}
+
+impl SlowProxy {
+    async fn start(delay: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap().to_string();
+        let url = url();
+        let (_, address) = url.split_once('@').unwrap();
+        let (postgres, _) = address.split_once('/').unwrap();
+        let (url, postgres) = (url.replacen(postgres, &proxy, 1), postgres.to_owned());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, Relaxed);
+                let postgres = postgres.clone();
+                tokio::spawn(async move {
+                    sleep(delay).await;
+                    let mut server = TcpStream::connect(postgres).await.unwrap();
+                    // Fails if one side just goes away, which is fine.
+                    let _ = copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+        Self { url, opened }
     }
 }
 
@@ -461,4 +513,43 @@ async fn an_operation_can_have_no_time_limit() {
 
     let expected = Outcome::Applied;
     assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_opens_although_each_caller_gives_up_before() {
+    Setup::new().migrate().await;
+    let proxy = SlowProxy::start(Duration::from_secs(2)).await;
+    let setup = Setup::new().url(&proxy.url);
+    let setup = setup.operation_timeout(Duration::from_secs(1)).connect();
+
+    let actual = setup.create_another_in_time().await;
+
+    let expected = Outcome::Applied;
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn callers_that_give_up_do_not_open_more_connections() {
+    let proxy = SlowProxy::start(MINUTE).await;
+    let setup = Setup::new().url(&proxy.url).max_connections(2);
+    let setup = setup.operation_timeout(Duration::from_secs(1)).connect();
+    setup.create_many_until_timeout().await;
+    setup.create_until_timeout().await;
+
+    let actual = proxy.opened.load(Relaxed);
+
+    let expected = 2;
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_does_not_wait_for_a_slow_connection_after_its_time_limit() {
+    let proxy = SlowProxy::start(MINUTE).await;
+    let setup = Setup::new().url(&proxy.url);
+    let setup = setup.operation_timeout(Duration::from_secs(1)).connect();
+
+    // Less than the time limit for connecting.
+    let actual = timeout(Duration::from_secs(4), setup.create()).await;
+
+    assert!(matches!(actual, Ok(Err(Error::Timeout))), "{actual:?}");
 }

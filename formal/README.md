@@ -111,6 +111,7 @@ All have at most one dropped transaction that holds locks, and one new task in a
 - A call with a single statement is one atomic step, as it never waits while it holds a lock. Renewals that hold a row for a while are modelled apart. That is an argument, not a check.
 - A lease can be taken over at any time, which allows more than the code does.
 - A `stop` of a stopped instance locks it too. A `resume` of one that is not stopped commits the state unchanged, which is a `send` without a new task here.
+- It leaves out how a connection is opened. A caller that gives up meanwhile frees its place only when that attempt ends, which has a time limit.
 - It leaves out starvation, timeouts of a lease while its renewal waits, the first commit of an instance, and the ids of `send_once`.
 
 ### `lease.tla`: the end of a lease, with a clock
