@@ -29,7 +29,7 @@ pub struct WorkerOptions {
     pub lease: Duration,
     /// How many times it renews a lease in the time that the lease lasts. With more, it
     /// keeps its tasks through more failed renewals, and notices sooner that another
-    /// process stopped the instance. After a slow call, it spreads them over what is left.
+    /// process stopped the instance. If they fail, it adds a few more just before the end.
     #[builder(default = NonZeroU32::new(2).unwrap())]
     pub lease_renewals: NonZeroU32,
     /// The longest wait before it notices a task that was queued by another process,
@@ -316,21 +316,24 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     /// it may be, because the storage has not answered for too long. After any stop, it
     /// renews at once to find out whether the lease was lost by it.
     async fn hold(&self, lease: Lease, mut leased_at: Instant, mut stops: watch::Receiver<()>) {
-        let renewals = self.options.lease_renewals.get();
-        // Those still due before the lease ends. One after a stop does not count, or many
-        // stops during an outage would use them up.
-        let mut due = renewals;
+        // One more, so that the last renewal comes before the end of the lease.
+        let part = self.options.lease / self.options.lease_renewals.get().saturating_add(1);
+        // Tokio's timer is no finer. A wait of zero would try again without a pause.
+        let part = part.max(Duration::from_millis(1));
+        // Whether it has sent a renewal of this lease, without those after a stop.
+        let mut tried = false;
         loop {
             // Not the time of its end, which can be too far away for an `Instant`.
             let left = self.options.lease.saturating_sub(leased_at.elapsed());
             if left.is_zero() {
                 return;
             }
-            // One more, so that the last renewal comes before the end of the lease.
-            let wait = left / due.saturating_add(1);
+            // Less than a part is left after failed renewals or a slow claim. Each try then
+            // comes sooner than the one before, but at most three of them fit in.
+            let wait = if left > part { part } else { left / 2 };
             let renewal = async {
                 tokio::select! {
-                    () = sleep(wait), if due > 0 => due -= 1,
+                    () = sleep(wait), if !tried || wait >= part / 10 => tried = true,
                     // Never fails, as this worker keeps the sender in its engine.
                     _ = stops.changed() => {}
                 }
@@ -341,7 +344,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             };
             // Includes the sleep, as the lease can end during it after a failed renewal.
             match timeout(left, renewal).await {
-                Ok((renewed_at, Ok(true))) => (leased_at, due) = (renewed_at, renewals),
+                Ok((renewed_at, Ok(true))) => (leased_at, tried) = (renewed_at, false),
                 Ok((_, Ok(false))) | Err(_) => return,
                 Ok((_, Err(error))) => {
                     tracing::warn!(task = %lease.task_id, ?error, "could not renew a lease");

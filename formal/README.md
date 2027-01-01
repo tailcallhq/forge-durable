@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `7e7b579ad156a99dae0b4ab3bddbadf6e4d75b69`.
+The models match commit `7e7b579ad156a99dae0b4ab3bddbadf6e4d75b69`, with the change to `Worker::hold` that came together with this line.
 
 ## Run them
 
@@ -123,7 +123,7 @@ All have at most one dropped transaction that holds locks, and one new task in a
 | `LocalIsSafe` | the worker never expects its lease to end later than the database does |
 | `NoOverrun` | the handler does not go on after the end of its lease |
 | `NoOverlap` | no other worker claims the task while its handler runs |
-| `RenewsInTime` | the lease does not end during a sleep of `hold` before all `lease_renewals` are sent, also after a slow claim or a slow error |
+| `RenewsInTime` | the lease does not end during a sleep of `hold` that began with enough time for another renewal, which is a fifth of the normal wait, and not before it has sent one, also after a slow claim or a slow error |
 
 | Config | Bounds |
 |---|---|
@@ -207,7 +207,7 @@ A run, and the number of tasks sent in it, has no limit. There is no clock, so a
 
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `lease-break-fullpart` is `hold` as it was when it always slept the same time: after a slow call, it slept past the end of the lease without another renewal. `cancel-break-stopearly` and `cancel-break-resumeearly` are `stop` and `resume` as they were before they waited for a call that gave up: each could return `false`, and then the `COMMIT` of the earlier one took effect. In `cancel-break-stopversion`, `stop` keeps the version of the instance, so a call that loaded the state before it is still applied after it. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `lease-break-fullpart` is `hold` as it was when it always slept the same time: after a slow call, it slept past the end of the lease without another renewal. `lease-break-spread` is the one after that, which sent `lease_renewals` renewals and no more: after slow errors, the last one came so early that the rest of the lease went unused. `cancel-break-stopearly` and `cancel-break-resumeearly` are `stop` and `resume` as they were before they waited for a call that gave up: each could return `false`, and then the `COMMIT` of the earlier one took effect. In `cancel-break-stopversion`, `stop` keeps the version of the instance, so a call that loaded the state before it is still applied after it. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
 
 ## Known counterexamples
 
