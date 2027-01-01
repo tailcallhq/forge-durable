@@ -74,7 +74,8 @@ Claim(x, t) ==
   /\ bad' = IF stopped THEN bad \cup {"claim while stopped"} ELSE bad
   /\ UNCHANGED <<version, stopped, state, op, stops, ledger, starts>>
 
-\* Worker::process. `select!` is biased: the handler is polled before the lease.
+\* Worker::process, once check_state has read the state. It does not look whether the instance is
+\* stopped. `select!` is biased: it and the handler are polled before the lease.
 Start(x) ==
   LET t == w[x].t IN
   /\ w[x].pc = "start"
@@ -159,8 +160,9 @@ GiveUp(x) ==
   /\ UNCHANGED <<version, stopped, state, task, op, faults, stops, ledger, starts, bad>>
 
 \* Worker::hold, Worker::process: `hold` returns once the lease is lost or may be. It drops
-\* the handler and the events of it that are being stored, but not `finish`.
-InHandler(x) == w[x].pc = "run" \/ (w[x].pc \in {"load", "commit"} /\ w[x].kind = "mid")
+\* the read of the state before the start, the handler, and the events of it that are being stored,
+\* but not `finish`.
+InHandler(x) == w[x].pc \in {"start", "run"} \/ (w[x].pc \in {"load", "commit"} /\ w[x].kind = "mid")
 Drop(x) ==
   /\ InHandler(x)
   /\ ~Holds(w[x].t, w[x].a) \/ task[w[x].t].expired
