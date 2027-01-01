@@ -10,20 +10,9 @@ use scopeguard::{ScopeGuard, guard};
 use tokio::time::{Instant, timeout};
 
 use crate::error::{Error, InvalidDatabaseUrl};
+use crate::limits::Limits;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
-
-/// Of the connections of a [`crate::Postgres`].
-#[derive(Debug, Clone, Copy)]
-pub struct Limits {
-    /// Of a whole operation: getting a connection plus the queries. Migrations do
-    /// not have this limit.
-    pub operation_timeout: Duration,
-    /// Of each single step of getting a connection. It does not bound the
-    /// total: the pool checks idle connections one after another.
-    pub connection_timeout: Duration,
-    pub max_connections: usize,
-}
 
 #[derive(Clone)]
 pub struct Database {

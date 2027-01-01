@@ -3,8 +3,9 @@
 
 mod database;
 mod error;
+mod limits;
 mod postgres;
 
-pub use database::Limits;
 pub use error::*;
+pub use limits::*;
 pub use postgres::*;
