@@ -48,6 +48,13 @@ impl Setup {
         self
     }
 
+    /// Names the connections, to find them in Postgres.
+    fn connection_name(mut self, name: &str) -> Self {
+        let separator = if self.url.contains('?') { '&' } else { '?' };
+        self.url = format!("{}{separator}application_name={name}", self.url);
+        self
+    }
+
     fn operation_timeout(mut self, timeout: Duration) -> Self {
         self.limits.operation_timeout = timeout;
         self
@@ -118,6 +125,29 @@ impl Database {
     async fn create(&self) -> Result<Outcome, Error> {
         let commit = self.commit(None, Vec::new(), Cause::Unnamed);
         self.postgres.commit(&self.program, commit).await
+    }
+
+    /// Stores the instance while it is blocked, until the time limit ends that.
+    async fn create_until_timeout(&self) {
+        let outcome = self.create().await;
+        assert!(matches!(outcome, Err(Error::Timeout)), "{outcome:?}");
+    }
+
+    /// Stores another instance. Tries again after a timeout, as a busy machine can take
+    /// longer than a short time limit to connect.
+    async fn create_another_in_time(&self) -> Outcome {
+        let created = async {
+            loop {
+                let mut commit = self.commit(None, Vec::new(), Cause::Unnamed);
+                commit.instance.id = InstanceId::new(Uuid::new_v4().to_string()).unwrap();
+                match self.postgres.commit(&self.program, commit).await {
+                    Err(Error::Timeout) => {}
+                    outcome => return outcome.unwrap(),
+                }
+            }
+        };
+        let outcome = timeout(Duration::from_secs(30), created).await;
+        outcome.expect("no operation ends in time")
     }
 
     async fn stop(&self) -> Result<bool, Error> {
@@ -233,6 +263,22 @@ impl Transaction {
     }
 }
 
+/// Returns whether Postgres closes all connections with this name within 30 s.
+async fn are_closed(name: &str) -> bool {
+    let mut connection = AsyncPgConnection::establish(&url()).await.unwrap();
+    let closed = async {
+        while count_connections(&mut connection, name).await > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(30), closed).await.is_ok()
+}
+
+async fn count_connections(connection: &mut AsyncPgConnection, name: &str) -> usize {
+    let named = format!("SELECT FROM pg_stat_activity WHERE application_name = '{name}'");
+    diesel::sql_query(named).execute(connection).await.unwrap()
+}
+
 #[derive(QueryableByName)]
 struct Name {
     #[diesel(sql_type = Text)]
@@ -305,9 +351,10 @@ fn an_invalid_url_is_rejected_without_quoting_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_operation_is_limited() {
-    // Connecting counts too, which takes a while on a busy machine.
     let timeout = Duration::from_secs(2);
     let setup = Setup::new().operation_timeout(timeout).migrate().await;
+    // Leaves a connection in the pool, so that the time limit ends a query below.
+    setup.create_another_in_time().await;
     let _transaction = setup.create_elsewhere().await;
 
     let actual = setup.create().await;
@@ -317,17 +364,37 @@ async fn a_slow_operation_is_limited() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_connection_of_a_slow_operation_is_replaced() {
-    // Connecting counts too, which takes a while on a busy machine.
     let timeout = Duration::from_secs(2);
     let setup = Setup::new().operation_timeout(timeout).migrate().await;
-    let transaction = setup.create_elsewhere().await;
-    setup.create().await.unwrap_err();
-    transaction.roll_back().await;
+    setup.create_another_in_time().await;
+    let _transaction = setup.create_elsewhere().await;
+    setup.create_until_timeout().await;
 
-    // The only connection of the pool would still be in use.
-    let actual = setup.create().await.unwrap();
+    // The only connection of the pool would still wait for the transaction.
+    let actual = setup.create_another_in_time().await;
 
     let expected = Outcome::Applied;
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connection_of_a_slow_operation_does_not_go_back_to_the_pool() {
+    let name = Uuid::new_v4().to_string();
+    let timeout = Duration::from_secs(2);
+    let setup = Setup::new().connection_name(&name);
+    let setup = setup.operation_timeout(timeout).migrate().await;
+    setup.create_another_in_time().await;
+    let mut transaction = setup.create_elsewhere().await;
+    let open = count_connections(&mut transaction.connection, &name).await;
+    setup.create_until_timeout().await;
+    // Postgres notices a closed connection only once its statement ends.
+    transaction.roll_back().await;
+
+    // The pool is not used again, as it would then replace a broken connection itself.
+    let closed = are_closed(&name).await;
+
+    let actual = (open > 0, closed);
+    let expected = (true, true);
     assert_eq!(actual, expected);
 }
 

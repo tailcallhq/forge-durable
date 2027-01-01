@@ -133,16 +133,12 @@ check locks locks-reach-dropped NeverWaitsForDropped
 check lease lease holds
 check lease lease-more holds
 check lease lease-long holds
-check lease lease-quick holds
-check lease lease-deadline holds
-check lease lease-deadline-long holds
-check lease lease-break-notimeout OverrunBound
+check lease lease-break-nodeadline NoOverlap
+check lease lease-break-nodeadline-stop NoOverlap
+check lease lease-break-notimeout NoOverrun
 check lease lease-break-fromanswer LocalIsSafe
-# Must fail, to show that the bound is reached.
-check lease lease-reach NeverFullNap
-# Known counterexamples of the code as it is: see README.md.
-check lease lease-overlap NoOverlap
-check lease lease-overlap-stop NoOverlap
+# Must fail, to show that a lease does end during a sleep.
+check lease lease-reach NeverEndsAsleep
 
 if [ "${1:-}" != quick ]; then
   compare_views

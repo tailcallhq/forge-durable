@@ -192,11 +192,12 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         let mut held = Box::pin(unconstrained(self.hold(task.lease(), leased_at, stops)));
         let readable = tokio::select! {
             biased;
-            readable = self.check_state(task) => readable,
+            // First, as the lease can be over already after a slow claim.
             () = &mut held => {
                 tracing::warn!(task = %task.id, "dropped a task before its command started");
                 return Ok(());
             }
+            readable = self.check_state(task) => readable,
         };
         if let Err(error) = readable {
             log_error(task, &error, "left a task, as it cannot read the state");
@@ -316,23 +317,29 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     /// renews at once to find out whether the lease was lost by it.
     async fn hold(&self, lease: Lease, mut leased_at: Instant, mut stops: watch::Receiver<()>) {
         // One more, so that the last renewal comes before the end of the lease.
-        let parts = self.options.lease_renewals.saturating_add(1);
+        let part = self.options.lease / self.options.lease_renewals.saturating_add(1).get();
         loop {
-            tokio::select! {
-                () = sleep(self.options.lease / parts.get()) => {}
-                // Never fails, as this worker keeps the sender in its engine.
-                _ = stops.changed() => {}
-            }
-            let renewed_at = Instant::now();
-            let storage = self.engine.storage();
-            let renewal = storage.reschedule(lease, self.options.lease, AttemptUse::Continues);
             // Not the time of its end, which can be too far away for an `Instant`.
             let left = self.options.lease.saturating_sub(leased_at.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            let renewal = async {
+                tokio::select! {
+                    () = sleep(part) => {}
+                    // Never fails, as this worker keeps the sender in its engine.
+                    _ = stops.changed() => {}
+                }
+                let renewed_at = Instant::now();
+                let storage = self.engine.storage();
+                let renewed = storage.reschedule(lease, self.options.lease, AttemptUse::Continues);
+                (renewed_at, renewed.await)
+            };
+            // Includes the sleep, as the lease can end during it after a failed renewal.
             match timeout(left, renewal).await {
-                Ok(Ok(true)) => leased_at = renewed_at,
-                Ok(Ok(false)) | Err(_) => return,
-                Ok(Err(_)) if leased_at.elapsed() >= self.options.lease => return,
-                Ok(Err(error)) => {
+                Ok((renewed_at, Ok(true))) => leased_at = renewed_at,
+                Ok((_, Ok(false))) | Err(_) => return,
+                Ok((_, Err(error))) => {
                     tracing::warn!(task = %lease.task_id, ?error, "could not renew a lease");
                 }
             }
