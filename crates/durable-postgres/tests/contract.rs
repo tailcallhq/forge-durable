@@ -267,15 +267,16 @@ async fn claims_each_task_once_in_order<S: Storage>(storage: &S, program: &Progr
 
 async fn claims_a_delayed_task_only_when_due<S: Storage>(storage: &S, program: &ProgramId) {
     let delay = Duration::from_millis(300);
-    let delayed = NewTask { delay, ..task("1") };
-    queue(storage, program, vec![delayed]).await;
+    let later = NewTask {
+        delay: LONG,
+        ..task("1")
+    };
+    let soon = NewTask { delay, ..task("2") };
+    queue(storage, program, vec![later, soon]).await;
 
-    assert_eq!(
-        storage.claim(program, 10, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
     tokio::time::sleep(delay).await;
-    claim_one(storage, program, LONG).await;
+    let claimed = claim_one(storage, program, LONG).await;
+    assert_eq!(claimed.command.as_str(), "2");
 }
 
 /// So a schedule cannot run twice for the same time, which is always a full second.
