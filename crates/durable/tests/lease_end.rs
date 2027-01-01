@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::future::pending;
 use std::io;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -49,22 +50,26 @@ impl Program for Job {
     }
 }
 
-/// A `Memory` that cannot be reached for a while from 5 s on, except to stop an instance.
+/// A `Memory` that cannot be reached for a while, except to stop an instance.
 #[derive(Clone)]
 struct Flaky {
     memory: Memory,
     begun: Instant,
+    down_after: Duration,
     /// The second from which it can be reached again.
     back_at: u64,
     /// How long each call takes to fail.
     error_after: Duration,
     /// How long the answer to a claim takes, once the tasks are claimed.
     claim_answer: Duration,
+    /// How many renewals were sent.
+    renewals: Arc<AtomicUsize>,
 }
 
 impl Flaky {
     async fn reach(&self) -> io::Result<&Memory> {
-        if (5..self.back_at).contains(&self.begun.elapsed().as_secs()) {
+        let elapsed = self.begun.elapsed();
+        if elapsed >= self.down_after && elapsed.as_secs() < self.back_at {
             sleep(self.error_after).await;
             return Err(io::Error::other("timeout"));
         }
@@ -110,6 +115,7 @@ impl Storage for Flaky {
         delay: Duration,
         attempt: AttemptUse,
     ) -> io::Result<bool> {
+        self.renewals.fetch_add(1, Ordering::SeqCst);
         let memory = self.reach().await?;
         Ok(memory.reschedule(lease, delay, attempt).await.unwrap())
     }
@@ -199,9 +205,11 @@ impl Setup {
         let flaky = Flaky {
             memory,
             begun,
+            down_after: Duration::from_secs(5),
             back_at: self.back_at,
             error_after: self.error_after,
             claim_answer: self.claim_answer,
+            renewals: Arc::default(),
         };
         let flaky = Engine::new(job(), flaky);
         let work = |worker| Work {
@@ -319,7 +327,21 @@ async fn a_command_goes_on_if_a_slow_claim_leaves_time_for_a_renewal() {
     assert_eq!(log, ["A starts at 21s"]);
 }
 
-/// The one at 6 s, after the stop, fails too. Those at 14 s and 22 s are still to come.
+/// Too little is left for a second try, but the first one always comes.
+#[tokio::test(start_paused = true)]
+async fn a_command_goes_on_if_a_claim_takes_almost_as_long_as_the_lease() {
+    let setup = Setup {
+        back_at: 0,
+        claim_answer: Duration::from_secs(29),
+        ..Setup::default()
+    };
+
+    let (log, _) = setup.execute().await;
+
+    assert_eq!(log, ["A starts at 29s"]);
+}
+
+/// The one at 6 s, after the stop, fails too. Those at 16 s and 26 s are still to come.
 #[tokio::test(start_paused = true)]
 async fn a_renewal_after_a_stop_is_an_extra_one() {
     let setup = Setup {
@@ -331,4 +353,94 @@ async fn a_renewal_after_a_stop_is_an_extra_one() {
     let (log, _) = setup.execute().await;
 
     assert_eq!(log, ["A starts at 0s"]);
+}
+
+/// The renewal at 10 s fails at 14 s, and the next one comes at 24 s.
+#[tokio::test(start_paused = true)]
+async fn a_command_goes_on_if_an_outage_ends_7_s_before_its_lease() {
+    let setup = Setup {
+        back_at: 23,
+        error_after: Duration::from_secs(4),
+        ..Setup::default()
+    };
+
+    let (log, _) = setup.execute().await;
+
+    assert_eq!(log, ["A starts at 0s"]);
+}
+
+/// The renewals at 10, 20, 25 and 27.5 s fail at once, and the last one is at 28.75 s.
+#[tokio::test(start_paused = true)]
+async fn a_command_goes_on_if_an_outage_ends_shortly_before_its_lease() {
+    let setup = Setup {
+        back_at: 28,
+        ..Setup::default()
+    };
+
+    let (log, _) = setup.execute().await;
+
+    assert_eq!(log, ["A starts at 0s"]);
+}
+
+/// How many renewals a worker sends in 60 s, if all of them fail at once.
+async fn failed_renewals(lease: Duration, lease_renewals: u32) -> usize {
+    let (memory, renewals) = (Memory::default(), Arc::default());
+    let job = || Job {
+        max_attempts: NonZeroU32::MIN,
+    };
+    let healthy = Engine::new(job(), memory.clone());
+    healthy.send(&instance("1"), "start".into()).await.unwrap();
+    let begun = Instant::now();
+    let flaky = Flaky {
+        memory,
+        begun,
+        // Once the command has started.
+        down_after: Duration::from_millis(1),
+        back_at: 60,
+        error_after: Duration::ZERO,
+        claim_answer: Duration::ZERO,
+        renewals: Arc::clone(&renewals),
+    };
+    let work = Work {
+        worker: "A",
+        begun,
+        log: Arc::default(),
+    };
+    let options = WorkerOptions::builder()
+        .lease(lease)
+        .lease_renewals(NonZeroU32::new(lease_renewals).unwrap())
+        .build();
+    let worker = Worker::new(Engine::new(job(), flaky), work, options);
+    tokio::spawn(async move { worker.run(pending()).await });
+    sleep(Duration::from_secs(59)).await;
+    renewals.load(Ordering::SeqCst)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_adds_at_most_three_renewals() {
+    let actual = failed_renewals(Duration::from_secs(30), 2).await;
+
+    assert_eq!(actual, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_lease_gets_the_same_renewals() {
+    let actual = failed_renewals(Duration::from_secs(1), 2).await;
+
+    assert_eq!(actual, 5);
+}
+
+/// They would be less than a nanosecond apart, and the clock would never go on.
+#[tokio::test(start_paused = true)]
+async fn the_most_renewals_do_not_keep_a_worker_busy() {
+    let actual = failed_renewals(Duration::from_secs(1), u32::MAX).await;
+
+    assert!(actual <= 1000, "{actual} renewals");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_longest_lease_needs_no_renewal() {
+    let actual = failed_renewals(Duration::MAX, 2).await;
+
+    assert_eq!(actual, 0);
 }

@@ -36,9 +36,9 @@ Nothing removes instances or the event ids of `send_once` yet. A worker reports 
 
 ### How long a lease lasts
 
-A worker renews a lease `lease_renewals` times before it ends, at even distances: with the default options, 10 and 20 seconds into a lease of 30. If a renewal fails, or a claim or a renewal is slow, it spreads the renewals that are still due over the time that is left. Once the lease ends, it drops the command.
+A worker renews a lease `lease_renewals` times before it ends, at even distances: with the default options, 10 and 20 seconds into a lease of 30. If a renewal fails, the next one comes after the same wait. Once no more than one such wait is left of the lease, it tries again after half of what is left, up to three times: if calls fail at once, at 25, 27.5 and 28.75 seconds. It does the same after a slow claim, and always tries at least once. Once the lease ends, it drops the command.
 
-So a call of the storage must fail well before the lease ends, or there is no time to try again. Limit a call, such as with `operation_timeout` of Postgres, to `lease / (lease_renewals + 1)` or less: 10 seconds with the default options. Keep `lease_renewals` at 2 or more, as with 1 there is no second try. A shorter limit leaves more time for the next tries, and a longer `lease` survives a longer outage, but then another worker also takes over later after a crash.
+So a call of the storage must fail well before the lease ends, or there is no time to try again. Limit a call, such as with `operation_timeout` of Postgres, to `lease / (lease_renewals + 1)` or less: 10 seconds with the default options. Keep `lease_renewals` at 2 or more, as with 1 a call that takes this long leaves no time for a second try. A shorter limit leaves more time for the next tries, and a longer `lease` survives a longer outage, but then another worker also takes over later after a crash.
 
 ## Stop and resume
 
