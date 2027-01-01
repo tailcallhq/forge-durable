@@ -50,7 +50,7 @@ Side effects that already happened stay. The state stays too, and `Engine::state
 - A delay went on during the stop. If it is over, the command runs at once.
 - After a quick resume, the new attempt can start while a worker in another process has not noticed the stop yet and still runs the old one. Nothing that the old one dispatches is applied, but its side effects can overlap, so make them idempotent by `Task::id`.
 
-Both return `false` if there was nothing to do, so repeat them after an error. Every process that can reach the storage can stop every instance in it, whichever process started it. Whether a caller may do so is for your application to check, as for events.
+Both return `false` if there was nothing to do, so repeat them after an error. If a call fails with a timeout, or you drop it, it may still take effect, but not after a later `stop` or `resume` of the instance has returned. So the last call that returned counts, also if it returned `false`. Every process that can reach the storage can stop every instance in it, whichever process started it. Whether a caller may do so is for your application to check, as for events.
 
 ## Use it with Postgres
 
@@ -70,7 +70,7 @@ Every change rewrites the whole file, so it gets slower as the file grows. Use P
 
 ## Use another storage
 
-Implement `durable::Storage`, whose methods say what they must do. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's clock, also for schedules: pause it, move it with `tokio::time::advance`, and look at what happened. `crates/verify` runs whole programs against every storage.
+Implement `durable::Storage`, whose methods say what they must do. A caller can give up on any call. A `commit` or `stop` that it gave up on must not take effect after a later one for the same instance has returned, so let the later one wait for it or make it conflict. Then add it to the macro in `crates/durable-postgres/tests/contract.rs`, which runs the same tests against every storage. `durable::Memory` is one for tests, and follows Tokio's clock, also for schedules: pause it, move it with `tokio::time::advance`, and look at what happened. `crates/verify` runs whole programs against every storage.
 
 ## Develop
 

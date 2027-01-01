@@ -123,6 +123,7 @@ contract! {
     a_lease_from_before_a_stop_cannot_commit_a_result
     a_stop_refuses_commits_from_before_it
     commits_from_before_a_stop_leave_no_tasks
+    a_repeated_stop_refuses_a_resume_from_before_it
     stops_only_one_instance
     an_unknown_instance_cannot_be_stopped
     an_instance_of_another_program_cannot_be_stopped
@@ -822,6 +823,16 @@ async fn commits_from_before_a_stop_leave_no_tasks(setup: Setup<impl Storage>) {
     let expected = Report::new(Reply::Commit(Applied))
         .state("3")
         .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+/// The caller of that resume may have given up, and it can still be under way.
+async fn a_repeated_stop_refuses_a_resume_from_before_it(setup: Setup<impl Storage>) {
+    let setup = run_one_of_two_tasks(setup).with(stop()).with(stop());
+
+    let actual = setup.execute(resume("1").based_on(Base::Previous)).await;
+
+    let expected = Report::new(Reply::Commit(Conflict)).state("0").stopped();
     assert_eq!(actual, expected);
 }
 

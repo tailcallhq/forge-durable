@@ -143,15 +143,15 @@ check lease lease-reach NeverEndsAsleep
 check cancel cancel holds
 check cancel cancel-live holds
 check cancel cancel-nodrop holds
-check cancel cancel-waits holds
+check cancel cancel-late-resume holds
+check cancel cancel-late-stop holds
 check cancel cancel-break-autocommit Once
 check cancel cancel-break-eventid Once
 check cancel cancel-break-reuse SendEnds
+check cancel cancel-break-stopearly StopHolds
+check cancel cancel-break-resumeearly ResumeHolds
 # Must fail, to show that this wait happens.
 check cancel cancel-reach NeverWaitsForDropped
-# Known counterexamples of the code as it is: see README.md.
-check cancel cancel-late-resume StopHolds
-check cancel cancel-late-stop ResumeHolds
 
 check events events holds
 check events events-order holds

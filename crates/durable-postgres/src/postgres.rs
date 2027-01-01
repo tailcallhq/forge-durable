@@ -47,6 +47,12 @@ struct InstanceRow {
 }
 
 #[derive(QueryableByName)]
+struct LockedRow {
+    #[diesel(sql_type = Bool)]
+    is_stopped: bool,
+}
+
+#[derive(QueryableByName)]
 struct ClaimedRow {
     #[diesel(sql_type = UuidSql)]
     id: Uuid,
@@ -136,13 +142,16 @@ impl Storage for Postgres {
         self.database
             .run(async |c| {
                 c.transaction(async |c| {
-                    let is_stopped = stop_instance(c, key).await?;
-                    if is_stopped {
-                        // Not one statement with the first, which may wait for a commit
+                    let Some(locked) = lock_instance(c, key).await? else {
+                        return Ok(false);
+                    };
+                    stop_instance(c, key).await?;
+                    if !locked.is_stopped {
+                        // Not one statement with the lock, which may wait for a commit
                         // and would then not see its new tasks.
                         hold_tasks(c, key).await?;
                     }
-                    Ok(is_stopped)
+                    Ok(!locked.is_stopped)
                 })
                 .await
             })
@@ -232,19 +241,34 @@ async fn write(
     Ok(Outcome::Applied)
 }
 
-/// Returns `false` if there is no such instance or it is stopped already.
+/// Until the transaction ends, all commits and stops of the instance wait. It also waits
+/// for one whose caller has given up, so that none takes effect later.
+async fn lock_instance(
+    c: &mut AsyncPgConnection,
+    (program, org_id, user_id, id): Key<'_>,
+) -> QueryResult<Option<LockedRow>> {
+    sql_query(include_str!("../sql/lock_instance.sql"))
+        .bind::<Text, _>(program)
+        .bind::<Text, _>(org_id)
+        .bind::<Text, _>(user_id)
+        .bind::<Text, _>(id)
+        .get_result(c)
+        .await
+        .optional()
+}
+
 async fn stop_instance(
     c: &mut AsyncPgConnection,
     (program, org_id, user_id, id): Key<'_>,
-) -> QueryResult<bool> {
-    let stopped = sql_query(include_str!("../sql/stop_instance.sql"))
+) -> QueryResult<()> {
+    sql_query(include_str!("../sql/stop_instance.sql"))
         .bind::<Text, _>(program)
         .bind::<Text, _>(org_id)
         .bind::<Text, _>(user_id)
         .bind::<Text, _>(id)
         .execute(c)
         .await?;
-    Ok(stopped > 0)
+    Ok(())
 }
 
 async fn hold_tasks(

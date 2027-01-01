@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `409fc3072162bc2028fe4c1ca5b83279d6f7021c`.
+The models match commit `409fc3072162bc2028fe4c1ca5b83279d6f7021c`, with the change to `stop` and `resume` that came together with this line.
 
 ## Run them
 
@@ -110,6 +110,7 @@ All have at most one dropped transaction that holds locks, and one new task in a
 
 - A call with a single statement is one atomic step, as it never waits while it holds a lock. Renewals that hold a row for a while are modelled apart. That is an argument, not a check.
 - A lease can be taken over at any time, which allows more than the code does.
+- A `stop` of a stopped instance locks it too. A `resume` of one that is not stopped commits the state unchanged, which is a `send` without a new task here.
 - It leaves out starvation, timeouts of a lease while its renewal waits, the first commit of an instance, and the ids of `send_once`.
 
 ### `lease.tla`: the end of a lease, with a clock
@@ -140,17 +141,17 @@ It has one command and one other claimer, clocks that run at the same speed, and
 | `NoHalf` | a transaction is stored as a whole or not at all |
 | `OkIsStored` | an event that `send_once` confirmed is in the state |
 | `SendEnds` | `send_once`, tried again, ends at some point, whatever was dropped before |
-| `StopHolds`, `ResumeHolds` | once `stop` or `resume` has returned, with `true` or `false`, the instance is stopped or not, until the same caller calls one of them again: see the known counterexamples |
+| `StopHolds`, `ResumeHolds` | once `stop` or `resume` has returned, with `true` or `false`, the instance is stopped or not, until the same caller calls one of them again |
 
 | Config | Bounds |
 |---|---|
 | `cancel` | 2 senders with the same event id, 2 workers, 1 caller that stops and resumes, 1 dropped transaction at a time |
 | `cancel-dropped2` | the same with 1 sender and 2 dropped transactions at a time |
 | `cancel-live` | `SendEnds` only: 2 senders, 1 worker, no stops, 2 drops in all |
-| `cancel-nodrop` | `cancel` without drops, where `StopHolds` and `ResumeHolds` hold too |
-| `cancel-waits` | both hold with drops, if `stop` and `resume` wait for an open transaction before they answer: 1 sender, 1 worker, 2 dropped transactions at a time |
+| `cancel-nodrop` | `cancel` without drops |
+| `cancel-late-resume`, `cancel-late-stop` | `StopHolds` or `ResumeHolds` only: 1 sender, 1 worker, 1 dropped transaction at a time |
 
-Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `SendEnds` assumes that Postgres ends a transaction after its connection is closed.
+Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `StopHolds` says nothing about a `stop` that found no instance: the first event can still be on its way, and there is no row to wait for. `SendEnds` assumes that Postgres ends a transaction after its connection is closed.
 
 ### `events.tla`: the events of a handler, and shutdown
 
@@ -202,19 +203,17 @@ A run, and the number of tasks sent in it, has no limit. There is no clock, so a
 
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `cancel-break-stopearly` and `cancel-break-resumeearly` are `stop` and `resume` as they were before they waited for a call that gave up: each could return `false`, and then the `COMMIT` of the earlier one took effect. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
 
 ## Known counterexamples
 
-Five stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
+Three stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
 
 - **`MidOnce` (`mid-once.cfg`): an event that a running command dispatched can be applied twice within one attempt.** The commit is stored but its answer is lost, so the worker commits the event again. Without a fault it holds (`mid-no-fault.cfg`). `events-repeat.cfg` shows the same. The last events of a command are not affected.
 - **`NoStartWhileStopped` (`no-start.cfg`): a command can start after `Engine::stop` has returned.** A worker claims the task, the instance is stopped, and then the handler starts. Nothing that it dispatches is applied, but its side effects happen until the worker notices the stop.
-- **`StopHolds` (`cancel-late-resume.cfg`): an instance can go on after `Engine::stop` has returned `false`.** A `resume` is dropped or times out while its `COMMIT` is on its way. `stop` still sees the old row, which is stopped, so it returns `false` without waiting for that transaction. Then the `COMMIT` takes effect.
-- **`ResumeHolds` (`cancel-late-stop.cfg`): an instance can be stopped after `Engine::resume` has returned `false`.** The same with a dropped `stop`: `resume` reads the old row, which is not stopped.
 - **`NotOvertaken` (`fair-overtaken.cfg`): a task waits for leftovers that became due after it.** A claim takes a leftover first, whenever the pace allows one. If handlers take longer than that wait and all slots are in use, each slot that gets free can go to a leftover. The wait ends, as attempts are limited. With attempts that do not count, it may never end (`fair-break-starve.cfg`).
 
-A sixth one is about a single late statement, and a test of the lease check in the stores showed it too:
+A fourth one is about a single late statement, and a test of the lease check in the stores showed it too:
 
 - **`NoLateRenewal` (`attempts-late-renewal.cfg`): a late renewal of an earlier holder can renew the lease of a later one.** A worker drops its renewal and gives the attempt back, the next claim gets the same number, and only then the renewal reaches the database. It sets the end of the lease to one `lease` of the earlier holder from then on, and changes nothing else. The renewal would have to be on its way for longer than `unreadable_delay`, 60 seconds by default.
 
@@ -227,6 +226,7 @@ If a fix makes one of them hold, change its line in `check-all` to `holds`.
 - The stores themselves, schedules, migrations, files, and stored data that cannot be read. Only `attempts.tla` has a command or state that cannot be read.
 - Handlers that block their thread, or that go on elsewhere after they are dropped, and how Tokio shares time within a task.
 - A panic in `update` or a handler, several commands from one event, and a handler that ends without an event. Only `events.tla` has the last one, and only that one and `fair.tla` have a panic of a handler.
+- What a `resume` does to an instance that is not stopped, in `durable.tla`: it only makes a new version, as an event does too.
 - Several owners. Only `locks.tla` and `fair.tla` have several instances, and only `events.tla` has shutdowns.
 
 ## When the code changes

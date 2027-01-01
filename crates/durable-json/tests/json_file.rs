@@ -96,6 +96,18 @@ impl Setup {
         claimed.expect("nothing keeps the lock").unwrap()
     }
 
+    /// Drops a stop while another process has the lock. Returns long after that released it.
+    async fn give_up_a_stop_while_locked(&self) {
+        let lock = fs::File::create(self.dir.path().join("store.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let (storage, program, instance) = (self.storage(), program(), instance("1"));
+        let stop = storage.stop(&program, &instance);
+        timeout(LOCK_RETRY * 10, stop).await.unwrap_err();
+        drop(lock);
+        // Long enough for many more tries to get the lock.
+        tokio::time::sleep(LOCK_RETRY * 50).await;
+    }
+
     /// The content of the file, if there is one.
     fn read(&self) -> Option<String> {
         fs::read_to_string(self.path()).ok()
@@ -225,6 +237,17 @@ fn shut_down_while_committing(delay: Duration) -> Shutdown {
         ended,
         left_a_readable_file: Runtime::new().unwrap().block_on(load).is_ok(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_gives_up_before_it_has_the_lock_changes_nothing() {
+    let setup = Setup::new().commit("1").await;
+    setup.give_up_a_stop_while_locked().await;
+
+    let actual = setup.load().await.unwrap().is_stopped;
+
+    let expected = false;
+    assert_eq!(actual, expected);
 }
 
 #[test]
