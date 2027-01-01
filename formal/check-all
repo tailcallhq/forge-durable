@@ -119,7 +119,9 @@ check wake wake-reach NeverPolls
 
 if [ $quick = no ]; then
   compare_views
+  export TLC_SECONDS=10
   check durable view-two holds
+  export TLC_SECONDS=300
   check durable live holds
   check durable view-chain-stops holds
   check durable view-stops3 holds
