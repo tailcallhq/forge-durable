@@ -1,0 +1,98 @@
+------------------------------ MODULE lease ------------------------------
+(* The lease of one running command with a clock: Worker::start, process and hold against the
+   due_at in the database. Can another worker start the command while the handler still runs?
+   Times are countdowns in ticks, so the length of a run and the number of renewals, errors and stops
+   are not bounded. A step takes no time; calls take up to D ticks.
+   Left out, and the commit: see ../README.md. *)
+EXTENDS Integers
+
+CONSTANTS L,     \* lease
+          R,     \* lease_renewals
+          D,     \* longest call of claim or reschedule, until its answer or error
+          Stops, \* whether stops of other instances on this engine wake hold early
+          Mode   \* "code", "deadline" (a change: also drops the handler at the end of the lease while it
+                 \* sleeps), or broken on purpose: "notimeout", "fromanswer"
+
+VARIABLES pc,    \* claiming, sleep, renew (in hold, while the handler runs), or dropped
+          db,    \* ticks until due_at of the lease in the database
+          loc,   \* ticks until lease_end, by which the worker goes
+          nap,   \* ticks left of the sleep in hold
+          age,   \* ticks since the call was sent
+          ran,   \* what the statement of this call did: "no" (not yet), "yes", "refused"
+          late,  \* a renewal whose caller gave up may still reach the database
+          taken, \* another worker has claimed the task
+          over   \* ticks that the handler has run since lease_end
+vars == <<pc, db, loc, nap, age, ran, late, taken, over>>
+
+Nap == L \div (R + 1)
+Down(n) == IF n > 0 THEN n - 1 ELSE 0
+Running == pc \in {"sleep", "renew"}
+
+Init == /\ pc = "claiming" /\ db = 0 /\ loc = L /\ nap = 0 /\ age = 0 /\ ran = "no"
+        /\ late = FALSE /\ taken = FALSE /\ over = 0
+
+\* claim.sql
+ClaimRuns == /\ pc = "claiming" /\ ran = "no" /\ ran' = "yes" /\ db' = L
+             /\ UNCHANGED <<pc, loc, nap, age, late, taken, over>>
+\* Worker::start gets the tasks, process polls the handler and hold begins with a sleep.
+ClaimAnswer == /\ pc = "claiming" /\ ran = "yes"
+               /\ IF Mode = "deadline" /\ loc = 0
+                  THEN pc' = "dropped" /\ nap' = 0
+                  ELSE pc' = "sleep" /\ nap' = Nap
+               /\ age' = 0 /\ ran' = "no"
+               /\ UNCHANGED <<db, loc, late, taken, over>>
+
+\* hold: the sleep is over, or stops.changed() after a stop of any instance
+Wake == /\ pc = "sleep" /\ (nap = 0 \/ Stops) /\ pc' = "renew" /\ nap' = 0 /\ age' = 0 /\ ran' = "no"
+        /\ UNCHANGED <<db, loc, late, taken, over>>
+\* reschedule.sql with AttemptUse::Continues
+RenewalRuns == /\ pc = "renew" /\ ran = "no"
+               /\ IF taken THEN ran' = "refused" /\ UNCHANGED db ELSE ran' = "yes" /\ db' = L
+               /\ UNCHANGED <<pc, loc, nap, age, late, taken, over>>
+\* hold: Ok(Ok(true)). timeout_at looks at the call first, so also at lease_end.
+Renewed == /\ pc = "renew" /\ ran = "yes" /\ pc' = "sleep" /\ nap' = Nap
+           /\ loc' = (IF Mode = "fromanswer" THEN L ELSE L - age)
+           /\ over' = 0 /\ age' = 0 /\ ran' = "no"
+           /\ UNCHANGED <<db, late, taken>>
+Drop == /\ pc' = "dropped" /\ nap' = 0 /\ age' = 0 /\ ran' = "no" /\ over' = 0
+        /\ late' = (late \/ (pc = "renew" /\ ran = "no"))
+        /\ UNCHANGED <<db, loc, taken>>
+Refused == pc = "renew" /\ ran = "refused" /\ Drop      \* hold: Ok(Ok(false))
+\* hold: an error, also after the statement ran. Sleeps again if lease_end is not reached.
+Failed == /\ pc = "renew"
+          /\ IF loc = 0 THEN Drop
+             ELSE /\ pc' = "sleep" /\ nap' = Nap /\ age' = 0 /\ ran' = "no"
+                  /\ late' = (late \/ ran = "no")
+                  /\ UNCHANGED <<db, loc, taken, over>>
+TimedOut == pc = "renew" /\ loc = 0 /\ Mode # "notimeout" /\ Drop
+Deadline == pc = "sleep" /\ loc = 0 /\ Mode = "deadline" /\ Drop
+
+LateRuns == /\ late /\ late' = FALSE /\ db' = (IF taken THEN db ELSE L)
+            /\ UNCHANGED <<pc, loc, nap, age, ran, taken, over>>
+
+\* What the worker does at once, before time goes on
+Urgent == \/ pc = "sleep" /\ (nap = 0 \/ (Mode = "deadline" /\ loc = 0))
+          \/ pc = "renew" /\ loc = 0 /\ Mode # "notimeout"
+          \/ pc \in {"claiming", "renew"} /\ age = D
+\* claim.sql of another worker, which then starts the command, or reports it as interrupted
+TakeOver == /\ ~taken /\ db = 0 /\ ~Urgent /\ (pc = "claiming" => ran = "yes") /\ taken' = TRUE
+            /\ UNCHANGED <<pc, db, loc, nap, age, ran, late, over>>
+Tick == /\ ~Urgent /\ pc # "dropped"
+        /\ db' = Down(db) /\ loc' = Down(loc) /\ nap' = Down(nap)
+        /\ age' = (IF pc = "sleep" THEN 0 ELSE age + 1)
+        /\ over' = (IF Running /\ loc = 0 THEN (IF over > L THEN over ELSE over + 1) ELSE 0)
+        /\ UNCHANGED <<pc, ran, late, taken>>
+
+Next == \/ ClaimRuns \/ ClaimAnswer \/ Wake \/ RenewalRuns \/ Renewed \/ Refused \/ Failed
+        \/ TimedOut \/ Deadline \/ LateRuns \/ TakeOver \/ Tick
+Spec == Init /\ [][Next]_vars
+
+\* The worker never thinks that it has the lease for longer than the database does.
+LocalIsSafe == Running /\ ~taken => loc <= db
+\* The handler goes on for at most one sleep after lease_end.
+OverrunBound == over <= Nap
+\* No one else claims the task while its handler runs.
+NoOverlap == ~(Running /\ taken)
+\* Must fail, to show that the bound is reached.
+NeverFullNap == over < Nap
+=============================================================================

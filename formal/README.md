@@ -22,7 +22,7 @@ On a machine that was busy with other builds, `quick` took 8 minutes, and the lo
 
 ## What is modelled
 
-One call of `Storage` is one atomic step in the first three models. `locks.tla` looks inside the calls of Postgres.
+One call of `Storage` is one atomic step in `durable.tla`, `attempts.tla` and `wake.tla`. `locks.tla` looks inside the calls of Postgres. In `lease.tla`, a call takes time, and its statement runs at one moment of it.
 
 ### `durable.tla`: the tasks of one instance
 
@@ -106,22 +106,43 @@ All have at most one dropped transaction that holds locks, and one new task in a
 - A lease can be taken over at any time, which allows more than the code does.
 - It leaves out starvation, timeouts of a lease while its renewal waits, the first commit of an instance, and the ids of `send_once`.
 
+### `lease.tla`: the end of a lease, with a clock
+
+`Worker::start`, `process` and `hold` of one running command, next to `due_at` in the database. Times are countdowns, so the length of a run and the number of renewals, errors and stops have no limit.
+
+| Property | Meaning |
+|---|---|
+| `LocalIsSafe` | the worker never expects its lease to end later than the database does |
+| `OverrunBound` | the handler goes on for at most `lease / (lease_renewals + 1)` after the end of its lease |
+| `NoOverlap` | no other worker claims the task while its handler runs: see the known counterexamples |
+
+| Config | Bounds |
+|---|---|
+| `lease` | a lease of 9 ticks, 2 renewals, calls of up to 10 ticks |
+| `lease-more` | 12 ticks, 5 renewals, calls of up to 13 |
+| `lease-long` | 30 ticks, 2 renewals, calls of up to 31 |
+| `lease-quick` | `NoOverlap` holds if calls take no time and no stop wakes `hold` early |
+| `lease-deadline`, `lease-deadline-long` | `NoOverlap` holds for a changed `hold`, which also drops the handler when the lease ends during its sleep |
+
+It has one command and one other claimer, clocks that run at the same speed, and a worker that reacts to a timer at once. At most one renewal that the worker gave up on can still reach the database. It leaves out a stop or resume of this instance, and what happens once the handler has ended.
+
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a handler goes on for as long as `OverrunBound` allows.
 
 ## Known counterexamples
 
-Two stronger properties do **not** hold for the code as it is. `check-all` expects both to fail, and tests against the library showed the same behaviour.
+Three stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
 
 - **`MidOnce` (`mid-once.cfg`): an event that a running command dispatched can be applied twice within one attempt.** The commit is stored but its answer is lost, so the worker commits the event again. Without a fault it holds (`mid-no-fault.cfg`). The last events of a command are not affected.
 - **`NoStartWhileStopped` (`no-start.cfg`): a command can start after `Engine::stop` has returned.** A worker claims the task, the instance is stopped, and then the handler starts. Nothing that it dispatches is applied, but its side effects happen until the worker notices the stop.
+- **`NoOverlap` (`lease-overlap.cfg`): a command can start again while its handler still runs.** A renewal fails after a while, and `hold` sleeps past the end of the lease before it looks again. Another worker claims the task meanwhile. `lease-overlap-stop.cfg` gets there with quick errors, if a stop of another instance wakes `hold` in between; only the first was tested against the library.
 
 If a fix makes one of them hold, change its line in `check-all` to `holds`.
 
 ## What is left out
 
-- Real lengths of leases, backoff and delays, and clocks that differ.
+- Real lengths of backoff and delays, and clocks that differ. Only `lease.tla` and `wake.tla` count time.
 - The inside of a call of `Storage`, except for what `locks.tla` has. Isolation levels other than the default of Postgres, and locks that are not on rows.
 - The stores themselves, schedules, migrations, files, and stored data that cannot be read. Only `attempts.tla` has a command that cannot be read.
 - Handlers that block their thread, or that go on elsewhere after they are dropped, and how Tokio shares time within a task.
