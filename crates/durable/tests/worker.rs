@@ -1162,3 +1162,17 @@ async fn a_short_outage_before_a_command_starts_uses_no_attempt() {
     assert_eq!(setup.attempts.lock().unwrap().len(), 1);
     setup.assert_state(&["a done"]).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn stores_a_result_without_a_time_limit() {
+    let setup = Setup::new();
+    let options = WorkerOptions {
+        store_timeout: Duration::MAX,
+        ..OPTIONS
+    };
+    setup.worker_with(options, pending());
+    setup.start(run("a")).await;
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&["a at 0s"]);
+    setup.assert_state(&["a done"]).await;
+}

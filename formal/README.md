@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `94873db673da7d4f6bf1fd7adb938ef4eced9471`.
+The models match commit `6a3f9701ebe0f507cfdf02f85b37c5cab7818727`.
 
 ## Run them
 

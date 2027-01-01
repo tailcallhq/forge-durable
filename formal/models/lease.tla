@@ -15,7 +15,7 @@ CONSTANTS L,     \* lease
 
 VARIABLES pc,    \* claiming, sleep, renew (in hold, while the handler runs), or dropped
           db,    \* ticks until due_at of the lease in the database
-          loc,   \* ticks until lease_end, by which the worker goes
+          loc,   \* ticks until leased_at + lease, by which the worker goes: lease_end below
           nap,   \* ticks left of the sleep in hold
           age,   \* ticks since the call was sent
           ran,   \* what the statement of this call did: "no" (not yet), "yes", "refused"
