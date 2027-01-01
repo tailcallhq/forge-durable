@@ -53,3 +53,76 @@ jobs:
       run: cargo nextest run --workspace
       env:
         TEST_DATABASE_URL: postgres://app:app@localhost:5432/app_test
+  formal_changes:
+    name: formal changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.changes.outputs.run }}
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: '2'
+    - id: changes
+      name: Look for changes to check
+      run: |-
+        run=true
+        if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          files=$(git diff --name-only HEAD^1 HEAD)
+          grep -qE '^(formal/|crates/(durable|durable-postgres)/(src|sql|migrations)/|crates/ci/|\.github/workflows/)' <<<"$files" || run=false
+        fi
+        echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+  formal_checks:
+    needs:
+    - formal_changes
+    if: needs.formal_changes.outputs.run == 'true'
+    name: formal ${{ matrix.part }}/8
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        part:
+        - 1
+        - 2
+        - 3
+        - 4
+        - 5
+        - 6
+        - 7
+        - 8
+      fail-fast: false
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v7
+    - name: Cache TLC
+      uses: actions/cache@v6
+      with:
+        path: formal/.cache/tla2tools-*.jar
+        key: tlc-${{ hashFiles('formal/tlc') }}
+    - name: TLA+ checks
+      run: formal/check-all ${{ matrix.part }}/8
+  formal:
+    needs:
+    - formal_changes
+    - formal_checks
+    if: always()
+    name: formal
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Result of the TLA+ checks
+      run: |-
+        echo "changes: $CHANGES, run: $RUN, checks: $CHECKS"
+        case "$CHANGES $RUN $CHECKS" in
+          "success true success" | "success false skipped") ;;
+          *) exit 1 ;;
+        esac
+      env:
+        CHANGES: ${{ needs.formal_changes.result }}
+        RUN: ${{ needs.formal_changes.outputs.run }}
+        CHECKS: ${{ needs.formal_checks.result }}
