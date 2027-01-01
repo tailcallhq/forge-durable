@@ -10,10 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
     AttemptUse, Cause, ClaimedTask, Cmd, Commit, Context, Engine, Error, Failure, Handler,
-    Instance, InstanceId, Lease, Memory, OrgId, Outcome, Owner, Program, ProgramId, Schedule,
-    Snapshot, Storage, Task, UserId, Worker, WorkerOptions,
+    Instance, InstanceId, Lease, Memory, NewTask, OrgId, Outcome, Owner, Program, ProgramId,
+    Schedule, Snapshot, Storage, Task, UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, advance, sleep};
 use uuid::Uuid;
@@ -131,6 +132,8 @@ impl Handler<Recorder> for Actor {
 struct Unreliable {
     memory: Memory,
     down: Arc<AtomicBool>,
+    /// Whether only loading an instance fails.
+    no_loads: Arc<AtomicBool>,
     /// Whether the commit of a result takes longer than a lease.
     slow_results: Arc<AtomicBool>,
 }
@@ -152,6 +155,9 @@ impl Storage for Unreliable {
     }
 
     async fn load(&self, program: &ProgramId, instance: &Instance) -> io::Result<Option<Snapshot>> {
+        if self.no_loads.load(Ordering::Relaxed) {
+            return Err(io::Error::other("no loads"));
+        }
         Ok(self.up()?.load(program, instance).await.unwrap())
     }
 
@@ -982,6 +988,179 @@ async fn a_stopped_instance_refuses_events() {
     // Its id was not used up by the refusal.
     send().await.unwrap();
     setup.assert_state(&["resumed done", "a done"]).await;
+}
+
+/// The same program in a newer release, whose state is no longer a list.
+struct NewerState;
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Log {
+    log: Vec<String>,
+}
+
+impl Program for NewerState {
+    type State = Log;
+    type Event = Event;
+    type Command = String;
+
+    fn id(&self) -> ProgramId {
+        Recorder.id()
+    }
+
+    fn update(&self, event: Event, state: Log) -> (Cmd<String>, Log) {
+        let (cmd, log) = Recorder.update(event, state.log);
+        (cmd, Log { log })
+    }
+
+    fn failed(&self, command: String, failure: Failure) -> Event {
+        Recorder.failed(command, failure)
+    }
+
+    fn resumed(&self) -> Event {
+        Recorder.resumed()
+    }
+}
+
+impl Handler<NewerState> for Actor {
+    type Error = io::Error;
+
+    async fn handle(&self, ctx: &Context<Event>, task: Task<String>) -> io::Result<()> {
+        Handler::<Recorder>::handle(self, ctx, task).await
+    }
+}
+
+fn instance_of(org: &str) -> Instance {
+    let mut instance = instance();
+    instance.owner.org_id = OrgId::new(org.into()).unwrap();
+    instance
+}
+
+/// Stores a state that [`Recorder`] cannot read, as a newer release does.
+async fn store_newer_state(setup: &Setup, instance: Instance, tasks: Vec<NewTask>) {
+    let storage = setup.engine.storage();
+    let snapshot = storage.load(&Recorder.id(), &instance).await.unwrap();
+    let commit = Commit {
+        instance,
+        base: snapshot.map(|snapshot| snapshot.version),
+        state: r#"{"log":[]}"#.into(),
+        tasks,
+        cause: Cause::Unnamed,
+    };
+    let outcome = storage.commit(&Recorder.id(), commit).await.unwrap();
+    assert_eq!(outcome, Outcome::Applied);
+}
+
+/// Stores an instance with one command, and a state that [`Recorder`] cannot read.
+async fn start_unreadable(setup: &Setup, org: &str, command: &str) {
+    let task = NewTask {
+        id: Uuid::now_v7(),
+        command: format!("{command:?}"),
+        delay: Duration::ZERO,
+        max_attempts: Some(ONCE),
+    };
+    store_newer_state(setup, instance_of(org), vec![task]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_states_do_not_hold_up_other_instances() {
+    let setup = Setup::new();
+    for n in 0..20 {
+        start_unreadable(&setup, &format!("org-{n}"), "a").await;
+    }
+    setup.worker_with(WorkerOptions::builder().build(), pending());
+    seconds(3_600).await;
+
+    let mut waits = Vec::new();
+    for n in 0..10 {
+        let start = Instant::now();
+        let command = format!("healthy {n}");
+        setup.start(run(&command)).await;
+        let has_started = |attempts: &[String]| attempts.iter().any(|a| a.starts_with(&command));
+        while !has_started(&setup.attempts.lock().unwrap()) {
+            sleep(Duration::from_millis(100)).await;
+        }
+        waits.push(start.elapsed().as_secs());
+    }
+    assert!(waits.iter().all(|wait| *wait < 5), "waited {waits:?} s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaves_an_instance_that_it_cannot_read_to_another_release() {
+    let setup = Setup::new();
+    start_unreadable(&setup, "org", "a").await;
+    setup.worker(pending());
+    seconds(100).await;
+    setup.assert_attempts(&[]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_release_runs_what_an_older_one_beside_it_cannot_read() {
+    let setup = Setup::new();
+    let newer = Engine::new(NewerState, setup.engine.storage().clone());
+    let once = run("a").max_attempts(ONCE);
+    newer.send(&instance(), Event::Start(once)).await.unwrap();
+
+    // The older release is alone at first, and then works beside the newer one.
+    setup.worker(seconds(130));
+    seconds(60).await;
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let actor = Actor {
+        start: setup.start,
+        attempts: attempts.clone(),
+    };
+    let worker = Worker::new(newer.clone(), actor, OPTIONS);
+    tokio::spawn(async move { worker.run(pending()).await });
+
+    setup.assert_no_tasks_left().await;
+    setup.assert_attempts(&[]);
+    assert_eq!(attempts.lock().unwrap().len(), 1);
+    let expected = Log {
+        log: vec!["a done".into()],
+    };
+    assert_eq!(newer.state(&instance()).await.unwrap(), Some(expected));
+}
+
+#[tokio::test(start_paused = true)]
+async fn frees_the_slot_if_the_state_becomes_unreadable_while_the_command_runs() {
+    let setup = Setup::new();
+    setup.start(run("slow")).await;
+    let options = WorkerOptions {
+        concurrency: NonZeroUsize::new(1).unwrap(),
+        ..OPTIONS
+    };
+    let worker = setup.worker_with(options, pending());
+    seconds(50).await;
+    store_newer_state(&setup, instance(), Vec::new()).await;
+    let healthy = Event::Start(run("healthy"));
+    let other = instance_of("other");
+    setup.engine.send(&other, healthy).await.unwrap();
+
+    seconds(350).await;
+    setup.assert_attempts(&["slow at 0s", "healthy at 100s"]);
+
+    // The command did start, so that attempt counts.
+    worker.abort();
+    seconds(OPTIONS.unreadable_delay.as_secs()).await;
+    let id = Recorder.id();
+    let claimed = setup.engine.storage().claim(&id, 1, 1, OPTIONS.lease);
+    let attempts: Vec<_> = claimed.await.unwrap().iter().map(|t| t.attempt).collect();
+    assert_eq!(attempts, [2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_outage_before_a_command_starts_uses_no_attempt() {
+    let setup = Setup::new();
+    setup.start(run("a").max_attempts(ONCE)).await;
+    let no_loads = setup.engine.storage().no_loads.clone();
+    no_loads.store(true, Ordering::Relaxed);
+    setup.worker(pending());
+    seconds(5).await;
+    setup.assert_attempts(&[]);
+
+    no_loads.store(false, Ordering::Relaxed);
+    setup.assert_no_tasks_left().await;
+    assert_eq!(setup.attempts.lock().unwrap().len(), 1);
+    setup.assert_state(&["a done"]).await;
 }
 
 #[tokio::test(start_paused = true)]
