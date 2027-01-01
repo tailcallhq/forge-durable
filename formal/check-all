@@ -147,11 +147,13 @@ check cancel cancel-live holds
 check cancel cancel-nodrop holds
 check cancel cancel-late-resume holds
 check cancel cancel-late-stop holds
+check cancel cancel-freeze holds
 check cancel cancel-break-autocommit Once
 check cancel cancel-break-eventid Once
 check cancel cancel-break-reuse SendEnds
 check cancel cancel-break-stopearly StopHolds
 check cancel cancel-break-resumeearly ResumeHolds
+check cancel cancel-break-stopversion StopFreezes
 # Must fail, to show that this wait happens.
 check cancel cancel-reach NeverWaitsForDropped
 
