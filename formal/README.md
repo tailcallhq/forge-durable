@@ -28,7 +28,7 @@ It fails if a check does not end as `check-all` expects: a property breaks, a ch
 
 ## What is modelled
 
-One call of `Storage` is one atomic step in `durable.tla`, `attempts.tla` and `wake.tla`. `locks.tla` and `cancel.tla` look inside the calls of Postgres. In `lease.tla`, a call takes time, and its statement runs at one moment of it.
+One call of `Storage` is one atomic step in `durable.tla`, `attempts.tla`, `wake.tla` and `events.tla`. `locks.tla` and `cancel.tla` look inside the calls of Postgres. In `lease.tla`, a call takes time, and its statement runs at one moment of it.
 
 ### `durable.tla`: the tasks of one instance
 
@@ -154,15 +154,41 @@ It has one command and one other claimer, clocks that run at the same speed, and
 
 Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `SendEnds` assumes that Postgres ends a transaction after its connection is closed.
 
+### `events.tla`: the events of a handler, and shutdown
+
+`Worker::run`, `perform`, `store` and `finish` for one command. A handler dispatches events in bursts and ends with `Ok` or an error at any point, also while a batch is being stored. Storage errors, lost answers, leases that end, panics and crashes count as faults.
+
+| Property | Meaning |
+|---|---|
+| `NoGap` | the program gets the events of an attempt in the order in which they were dispatched, and none is left out |
+| `InOrder` | nor is one repeated within an attempt: holds without lost answers, see `MidOnce` below |
+| `AttemptsApart` | no event of an attempt comes after one of a later attempt |
+| `OkComplete`, `OkNotEmpty` | after `Ok`, all events are applied, and those of the last poll of the handler exactly once |
+| `ErrComplete` | all events of a failed attempt are applied before its retry is queued, or before the event of `Program::failed` |
+| `FailedIsLast`, `EndIsEnd` | the event of `failed` comes once and last, and nothing is applied after the end of a command |
+| `NothingAbandoned` | `run` finishes what it has started: without a fault, no leased task is without a worker |
+| `NoStartAfterLeave` | no command starts once `run` has seen the shutdown |
+| `ShutdownEnds` | `run` returns at some point after the shutdown, if handlers end |
+
+| Config | Bounds |
+|---|---|
+| `events` | 2 workers, up to 3 events in an attempt, 2 attempts, 2 faults |
+| `events-order` | the same with 4 events, and no lost answers |
+| `events-more` | 5 events, 3 attempts, 1 fault |
+| `events-shutdown` | with shutdowns at any time: 2 events, 2 attempts, 1 fault |
+| `events-live` | `ShutdownEnds` only: 1 event, 2 attempts, 1 fault, with shutdowns |
+
+A batch has at most 2 events, and each worker one slot. One poll of `perform` is one step. It has one command, so it leaves out a worker that waits for several at its shutdown, commands that a result queues, and stops. A handler or a storage call that never ends keeps `run` from returning, which is how it is meant to work.
+
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a handler goes on for as long as `OverrunBound` allows, and `cancel-reach` that a call waits for a dropped transaction.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a handler goes on for as long as `OverrunBound` allows, and `cancel-reach` that a call waits for a dropped transaction. `events-reach` shows that a command can start after `shutdown` is complete, if its claim was already under way.
 
 ## Known counterexamples
 
 Five stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
 
-- **`MidOnce` (`mid-once.cfg`): an event that a running command dispatched can be applied twice within one attempt.** The commit is stored but its answer is lost, so the worker commits the event again. Without a fault it holds (`mid-no-fault.cfg`). The last events of a command are not affected.
+- **`MidOnce` (`mid-once.cfg`): an event that a running command dispatched can be applied twice within one attempt.** The commit is stored but its answer is lost, so the worker commits the event again. Without a fault it holds (`mid-no-fault.cfg`). `events-repeat.cfg` shows the same. The last events of a command are not affected.
 - **`NoStartWhileStopped` (`no-start.cfg`): a command can start after `Engine::stop` has returned.** A worker claims the task, the instance is stopped, and then the handler starts. Nothing that it dispatches is applied, but its side effects happen until the worker notices the stop.
 - **`NoOverlap` (`lease-overlap.cfg`): a command can start again while its handler still runs.** A renewal fails after a while, and `hold` sleeps past the end of the lease before it looks again. Another worker claims the task meanwhile. `lease-overlap-stop.cfg` gets there with quick errors, if a stop of another instance wakes `hold` in between; only the first was tested against the library.
 - **`StopHolds` (`cancel-late-resume.cfg`): an instance can go on after `Engine::stop` has returned `false`.** A `resume` is dropped or times out while its `COMMIT` is on its way. `stop` still sees the old row, which is stopped, so it returns `false` without waiting for that transaction. Then the `COMMIT` takes effect.
@@ -180,8 +206,8 @@ If a fix makes one of them hold, change its line in `check-all` to `holds`.
 - The inside of a call of `Storage`, except for what `locks.tla` has. Isolation levels other than the default of Postgres, and locks that are not on rows.
 - The stores themselves, schedules, migrations, files, and stored data that cannot be read. Only `attempts.tla` has a command or state that cannot be read.
 - Handlers that block their thread, or that go on elsewhere after they are dropped, and how Tokio shares time within a task.
-- A panic in `update` or a handler, several commands from one event, and a handler that ends without an event.
-- Shutdown, and several owners. Only `locks.tla` has several instances.
+- A panic in `update` or a handler, several commands from one event, and a handler that ends without an event. Only `events.tla` has the last one, and a panic of a handler.
+- Several owners. Only `locks.tla` has several instances, and only `events.tla` has shutdowns.
 
 ## When the code changes
 

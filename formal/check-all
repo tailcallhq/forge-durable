@@ -39,7 +39,7 @@ check() { # <module> <config> <"holds", or the property that must fail>
   verdict=UNEXPECTED
   case $3 in
     holds) [ $code = 0 ] && grep -q 'No error has been found' "$log" && verdict=as-expected ;;
-    AllDone | SendEnds) [ $code = 13 ] && grep -q 'Temporal properties were violated' "$log" && verdict=as-expected ;;
+    AllDone | SendEnds | ShutdownEnds) [ $code = 13 ] && grep -q 'Temporal properties were violated' "$log" && verdict=as-expected ;;
     *) { [ $code = 12 ] || [ $code = 13 ]; } && grep -q "property $3 is violated\|Invariant $3 is violated" "$log" &&
       verdict=as-expected ;;
   esac
@@ -157,6 +157,20 @@ check cancel cancel-reach NeverWaitsForDropped
 check cancel cancel-late-resume StopHolds
 check cancel cancel-late-stop ResumeHolds
 
+check events events holds
+check events events-order holds
+check events events-shutdown holds
+check events events-live holds
+check events events-break-dropbatch NoGap
+check events events-break-droperr ErrComplete
+check events events-break-split OkComplete
+check events events-break-abort NothingAbandoned
+check events events-break-unbiased ShutdownEnds
+# Must fail, to show that a claim that is under way at the shutdown still starts its command.
+check events events-reach NeverStartsLate
+# The same known counterexample as mid-once: see README.md.
+check events events-repeat InOrder
+
 if [ "${1:-}" != quick ]; then
   compare_views
   check durable view-two holds
@@ -170,6 +184,7 @@ if [ "${1:-}" != quick ]; then
   check locks locks-callers2 holds
   check locks locks-insts2 holds
   check cancel cancel-dropped2 holds
+  check events events-more holds
 fi
 echo "part $part of $parts: ran $ran of $seen checks"
 [ $ran -gt 0 ] || bad=1
