@@ -8,7 +8,7 @@ use bon::Builder;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::task::{JoinSet, unconstrained};
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::{
     AttemptUse, Cause, ClaimedTask, Context, Engine, Error, Failure, Handler, Lease, Outcome,
@@ -145,7 +145,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             None => limit,
         };
         let program = self.engine.program().id();
-        let lease_end = Instant::now() + self.options.lease;
+        let leased_at = Instant::now();
         // From before the claim, so that it also sees a stop right after it.
         let stops = self.engine.stops();
         let storage = self.engine.storage();
@@ -159,7 +159,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                     let worker = self.clone();
                     let stops = stops.clone();
                     running.spawn(async move {
-                        if let Err(error) = worker.process(&task, lease_end, stops).await {
+                        if let Err(error) = worker.process(&task, leased_at, stops).await {
                             log_error(&task, &error, "could not store the result of a task");
                         }
                     });
@@ -174,7 +174,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     async fn process(
         &self,
         task: &ClaimedTask,
-        lease_end: Instant,
+        leased_at: Instant,
         stops: watch::Receiver<()>,
     ) -> Result<(), Error<S::Error>> {
         let command = match serde_json::from_str(&task.command) {
@@ -189,7 +189,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         };
         // A handler that always has work ready uses up the budget that Tokio gives a task
         // for each poll. What runs beside it must go on without one.
-        let mut held = Box::pin(unconstrained(self.hold(task.lease(), lease_end, stops)));
+        let mut held = Box::pin(unconstrained(self.hold(task.lease(), leased_at, stops)));
         let readable = tokio::select! {
             biased;
             readable = self.check_state(task) => readable,
@@ -249,10 +249,12 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     /// Fails if this release cannot read the state of the instance, so that it could not
     /// store the result of the command either. Waits for the end of a short outage.
     async fn check_state(&self, task: &ClaimedTask) -> Result<(), Error<S::Error>> {
-        let deadline = Instant::now() + self.options.store_timeout;
+        let started_at = Instant::now();
         loop {
             match self.engine.state(&task.instance).await {
-                Err(error @ Error::Storage(_)) if Instant::now() < deadline => {
+                Err(error @ Error::Storage(_))
+                    if started_at.elapsed() < self.options.store_timeout =>
+                {
                     log_error(task, &error, "will try again to read the state");
                     sleep(self.options.store_retry_interval).await;
                 }
@@ -312,7 +314,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     /// Renews the lease for as long as it is polled. Returns when it is lost, or when
     /// it may be, because the storage has not answered for too long. After any stop, it
     /// renews at once to find out whether the lease was lost by it.
-    async fn hold(&self, lease: Lease, mut lease_end: Instant, mut stops: watch::Receiver<()>) {
+    async fn hold(&self, lease: Lease, mut leased_at: Instant, mut stops: watch::Receiver<()>) {
         // One more, so that the last renewal comes before the end of the lease.
         let parts = self.options.lease_renewals.saturating_add(1);
         loop {
@@ -324,10 +326,12 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             let renewed_at = Instant::now();
             let storage = self.engine.storage();
             let renewal = storage.reschedule(lease, self.options.lease, AttemptUse::Continues);
-            match timeout_at(lease_end, renewal).await {
-                Ok(Ok(true)) => lease_end = renewed_at + self.options.lease,
+            // Not the time of its end, which can be too far away for an `Instant`.
+            let left = self.options.lease.saturating_sub(leased_at.elapsed());
+            match timeout(left, renewal).await {
+                Ok(Ok(true)) => leased_at = renewed_at,
                 Ok(Ok(false)) | Err(_) => return,
-                Ok(Err(_)) if Instant::now() >= lease_end => return,
+                Ok(Err(_)) if leased_at.elapsed() >= self.options.lease => return,
                 Ok(Err(error)) => {
                     tracing::warn!(task = %lease.task_id, ?error, "could not renew a lease");
                 }
@@ -362,7 +366,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         events: &[P::Event],
         cause: Cause,
     ) -> Result<bool, Error<S::Error>> {
-        let deadline = Instant::now() + self.options.store_timeout;
+        let started_at = Instant::now();
         loop {
             let result = if events.is_empty() {
                 let finished = self.engine.storage().finish(task.lease());
@@ -373,7 +377,9 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             };
             match result {
                 Err(Error::Stopped) => return Ok(false),
-                Err(error @ Error::Storage(_)) if Instant::now() < deadline => {
+                Err(error @ Error::Storage(_))
+                    if started_at.elapsed() < self.options.store_timeout =>
+                {
                     log_error(task, &error, "will try again to store the result of a task");
                     sleep(self.options.store_retry_interval).await;
                 }
