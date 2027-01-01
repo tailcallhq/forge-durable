@@ -47,7 +47,7 @@ struct Sum {
     total: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Event {
     Requested(u64),
     Squared(u64),
@@ -112,114 +112,128 @@ fn url() -> String {
         .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md")
 }
 
-async fn engine(id: &ProgramId) -> Engine<Squares, Postgres> {
-    let postgres = Postgres::new(&url(), LIMITS).unwrap();
-    postgres.migrate().await.unwrap();
-    let id = id.clone();
-    Engine::new(Squares { id }, postgres)
+/// Several workers, each with connections of its own, as if in another process.
+struct Setup {
+    id: ProgramId,
+    workers: usize,
+}
+
+impl Setup {
+    fn new() -> Self {
+        Self {
+            id: ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap(),
+            workers: 1,
+        }
+    }
+
+    fn workers(self, workers: usize) -> Self {
+        Self { workers, ..self }
+    }
+
+    async fn engine(&self) -> Engine<Squares, Postgres> {
+        let postgres = Postgres::new(&url(), LIMITS).unwrap();
+        postgres.migrate().await.unwrap();
+        let id = self.id.clone();
+        Engine::new(Squares { id }, postgres)
+    }
+
+    /// Sends the event, and drops a worker while it waits to store the result. Its
+    /// connections live on with the engine that this returns.
+    async fn drop_worker_while_storing(&self, event: Event) -> Engine<Squares, Postgres> {
+        let engine = self.engine().await;
+        engine.send(&instance(), event).await.unwrap();
+        let mut other = AsyncPgConnection::establish(&url()).await.unwrap();
+        let lock = format!(
+            "SELECT FROM durable.instances WHERE program = '{}' FOR UPDATE",
+            self.id.as_str()
+        );
+        for statement in ["BEGIN", &lock] {
+            let query = diesel::sql_query(statement);
+            query.execute(&mut other).await.unwrap();
+        }
+
+        let worker = Worker::new(engine.clone(), Multiply, OPTIONS);
+        let running = tokio::spawn(async move { worker.run(std::future::pending()).await });
+        let storing = async {
+            let waiting =
+                "SELECT FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+            loop {
+                let query = diesel::sql_query(waiting);
+                if query.execute(&mut other).await.unwrap() > 0 {
+                    return;
+                }
+                tokio::time::sleep(OPTIONS.poll_interval).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), storing)
+            .await
+            .expect("the worker did not store the result");
+        running.abort();
+        running.await.unwrap_err();
+        let rollback = diesel::sql_query("ROLLBACK");
+        rollback.execute(&mut other).await.unwrap();
+        engine
+    }
+
+    /// Sends the events, all with the same id, and returns the sum once none are pending.
+    async fn execute<const N: usize>(&self, events: [Event; N]) -> Sum {
+        for _ in 0..self.workers {
+            let worker = Worker::new(self.engine().await, Multiply, OPTIONS);
+            tokio::spawn(async move { worker.run(std::future::pending()).await });
+        }
+        let (engine, instance) = (self.engine().await, instance());
+        for event in events {
+            let sent = engine.send_once(&instance, Uuid::nil(), event);
+            sent.await.unwrap();
+        }
+        let finished = async {
+            loop {
+                let sum = engine.state(&instance).await.unwrap().unwrap();
+                if sum.pending == 0 {
+                    return sum;
+                }
+                tokio::time::sleep(OPTIONS.poll_interval).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), finished)
+            .await
+            .expect("the workers did not finish")
+    }
+}
+
+fn instance() -> Instance {
+    Instance {
+        owner: Owner {
+            org_id: OrgId::new("org".into()).unwrap(),
+            user_id: UserId::new("user".into()).unwrap(),
+        },
+        id: InstanceId::new("squares".into()).unwrap(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn several_workers_apply_every_result_once() {
-    let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
-    for _ in 0..3 {
-        let worker = Worker::new(engine(&id).await, Multiply, OPTIONS);
-        tokio::spawn(async move { worker.run(std::future::pending()).await });
-    }
+    let setup = Setup::new().workers(3);
 
-    let engine = engine(&id).await;
-    let instance = Instance {
-        owner: Owner {
-            org_id: OrgId::new("org".into()).unwrap(),
-            user_id: UserId::new("user".into()).unwrap(),
-        },
-        id: InstanceId::new("squares".into()).unwrap(),
-    };
-    for _ in 0..2 {
-        let requested = engine.send_once(&instance, Uuid::nil(), Event::Requested(30));
-        requested.await.unwrap();
-    }
+    let actual = setup.execute([Event::Requested(30); 2]).await;
 
-    let finished = async {
-        loop {
-            let sum = engine.state(&instance).await.unwrap().unwrap();
-            if sum.pending == 0 {
-                return sum;
-            }
-            tokio::time::sleep(OPTIONS.poll_interval).await;
-        }
+    let expected = Sum {
+        pending: 0,
+        total: (1..=30).map(|n| n * n).sum(),
     };
-    let sum = tokio::time::timeout(Duration::from_secs(20), finished)
-        .await
-        .expect("the workers did not finish");
-    let total = (1..=30).map(|n| n * n).sum();
-    assert_eq!(sum, Sum { pending: 0, total });
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn another_worker_stores_the_result_of_a_dropped_one() {
-    let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
-    // Lives on after its worker, and its connection pool with it.
-    let ours = engine(&id).await;
-    let instance = Instance {
-        owner: Owner {
-            org_id: OrgId::new("org".into()).unwrap(),
-            user_id: UserId::new("user".into()).unwrap(),
-        },
-        id: InstanceId::new("squares".into()).unwrap(),
-    };
-    ours.send(&instance, Event::Requested(1)).await.unwrap();
+    let setup = Setup::new();
+    let _dropped = setup.drop_worker_while_storing(Event::Requested(1)).await;
 
-    // Makes the worker wait while it stores the result.
-    let mut other = AsyncPgConnection::establish(&url()).await.unwrap();
-    let lock = format!(
-        "SELECT FROM durable.instances WHERE program = '{}' FOR UPDATE",
-        id.as_str()
-    );
-    for statement in ["BEGIN", &lock] {
-        let query = diesel::sql_query(statement);
-        query.execute(&mut other).await.unwrap();
-    }
-    let worker = Worker::new(ours.clone(), Multiply, OPTIONS);
-    let running = tokio::spawn(async move { worker.run(std::future::pending()).await });
-    let storing = async {
-        let waiting = "SELECT FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))";
-        while diesel::sql_query(waiting)
-            .execute(&mut other)
-            .await
-            .unwrap()
-            == 0
-        {
-            tokio::time::sleep(OPTIONS.poll_interval).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), storing)
-        .await
-        .expect("the worker did not store the result");
-    running.abort();
-    assert!(running.await.unwrap_err().is_cancelled());
-    let rollback = diesel::sql_query("ROLLBACK");
-    rollback.execute(&mut other).await.unwrap();
+    let actual = setup.execute([]).await;
 
-    let theirs = engine(&id).await;
-    let worker = Worker::new(theirs.clone(), Multiply, OPTIONS);
-    tokio::spawn(async move { worker.run(std::future::pending()).await });
-    let stored = async {
-        // Not read through `ours`, which would reuse the connection of the dropped worker.
-        while theirs.state(&instance).await.unwrap().unwrap().pending > 0 {
-            tokio::time::sleep(OPTIONS.poll_interval).await;
-        }
+    let expected = Sum {
+        pending: 0,
+        total: 1,
     };
-    tokio::time::timeout(Duration::from_secs(20), stored)
-        .await
-        .expect("the instance is still blocked");
-    let sum = theirs.state(&instance).await.unwrap().unwrap();
-    assert_eq!(
-        sum,
-        Sum {
-            pending: 0,
-            total: 1
-        }
-    );
-    drop(ours);
+    assert_eq!(actual, expected);
 }

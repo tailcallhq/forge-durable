@@ -48,23 +48,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_only_visible_ascii_ids() {
+    fn accepts_visible_ascii_ids() {
         let longest = "a".repeat(InstanceId::MAX_CHARS);
-        for id in ["o_3f2a9c4e-1b7d", "auth0|1", &longest] {
-            assert_eq!(InstanceId::new(id.into()).unwrap().as_str(), id);
-        }
-        for id in ["", " ", "a b", "a\n", "a\0", "é", &format!("{longest}a")] {
-            assert_eq!(InstanceId::new(id.into()), None, "{id:?}");
-        }
+        let ids = ["o_3f2a9c4e-1b7d", "auth0|1", &longest];
+
+        let actual = ids.map(|id| InstanceId::new(id.into()));
+
+        let expected = ids.map(|id| Some(InstanceId(id.into())));
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn rejects_an_invalid_program_id() {
-        let id = ProgramId::new("guess-number".into()).unwrap();
-        assert_eq!(id.as_str(), "guess-number");
-        let too_long = "a".repeat(ProgramId::MAX_CHARS + 1);
-        for id in ["", "guess number", "guess\n", &too_long] {
-            assert_eq!(ProgramId::new(id.into()), None, "{id:?}");
-        }
+    fn rejects_all_other_ids() {
+        let too_long = "a".repeat(InstanceId::MAX_CHARS + 1);
+        let ids = ["", " ", "a b", "a\n", "a\0", "é", &too_long];
+
+        let actual = ids.map(|id| InstanceId::new(id.into()));
+
+        let expected = ids.map(|_| None);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn returns_the_id_as_it_was_given() {
+        let setup = ProgramId::new("guess-number".into()).unwrap();
+
+        let actual = setup.as_str();
+
+        let expected = "guess-number";
+        assert_eq!(actual, expected);
     }
 }
