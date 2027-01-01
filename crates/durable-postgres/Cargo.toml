@@ -10,6 +10,7 @@ diesel.workspace = true
 diesel-async.workspace = true
 diesel_migrations.workspace = true
 durable.workspace = true
+scopeguard.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
