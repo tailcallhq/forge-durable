@@ -1,6 +1,6 @@
 //! Tells a story step by step, such as a crash or an outage, and reports what came of it.
-//! It runs on [`Memory`] with paused time, which jumps to the next timer as soon as
-//! everything waits. So the times are exact.
+//! It runs on [`Memory`] with paused time, so the times are exact. [`Setup::race`] tells it
+//! many times, with other delays of the storage that follow from a seed.
 
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -14,6 +14,8 @@ use durable::{
     Snapshot, Storage, Task, UserId, Worker, WorkerOptions,
 };
 use pretty_assertions::assert_eq;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -34,6 +36,12 @@ pub const ONCE: NonZeroU32 = NonZeroU32::new(1).unwrap();
 
 /// Longer than any story takes, so nothing is still running or delayed.
 pub const TO_THE_END: Duration = seconds(1_000);
+
+/// Of a request or an answer in a race.
+const MAX_DELAY: Duration = Duration::from_millis(50);
+
+/// How many times a race is run.
+const RACES: u64 = 200;
 
 pub const fn seconds(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
@@ -150,8 +158,12 @@ struct Unreliable {
     down: Arc<AtomicBool>,
     /// Whether only loading an instance fails.
     no_loads: Arc<AtomicBool>,
+    /// Whether only renewing a lease fails.
+    no_renewals: Arc<AtomicBool>,
     /// Whether the commit of a result takes longer than a lease.
     slow_results: Arc<AtomicBool>,
+    /// In a race, decides how long each request and each answer takes.
+    delays: Option<Arc<Mutex<StdRng>>>,
 }
 
 impl Unreliable {
@@ -160,6 +172,22 @@ impl Unreliable {
             return Err(io::Error::other("down"));
         }
         Ok(&self.memory)
+    }
+
+    /// Lets others go first, for up to this long. Does nothing outside of a race.
+    async fn delay(&self, max: Duration) {
+        if let Some(delays) = &self.delays {
+            let delay = delays.lock().unwrap().random_range(Duration::ZERO..=max);
+            sleep(delay).await;
+        }
+    }
+
+    /// Takes a while to reach the storage, and again to come back with the answer.
+    async fn call<T>(&self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        self.delay(MAX_DELAY).await;
+        let answer = operation.await;
+        self.delay(MAX_DELAY).await;
+        answer
     }
 }
 
@@ -171,22 +199,29 @@ impl Storage for Unreliable {
     }
 
     async fn load(&self, program: &ProgramId, instance: &Instance) -> io::Result<Option<Snapshot>> {
-        if self.no_loads.load(Ordering::Relaxed) {
-            return Err(io::Error::other("no loads"));
-        }
-        Ok(self.up()?.load(program, instance).await.unwrap())
+        self.call(async {
+            if self.no_loads.load(Ordering::Relaxed) {
+                return Err(io::Error::other("no loads"));
+            }
+            Ok(self.up()?.load(program, instance).await.unwrap())
+        })
+        .await
     }
 
     async fn commit(&self, program: &ProgramId, commit: Commit) -> io::Result<Outcome> {
-        let is_result = matches!(commit.cause, Cause::Task(_));
-        if is_result && self.slow_results.load(Ordering::Relaxed) {
-            sleep(OPTIONS.lease * 3).await;
-        }
-        Ok(self.up()?.commit(program, commit).await.unwrap())
+        self.call(async {
+            let is_result = matches!(commit.cause, Cause::Task(_));
+            if is_result && self.slow_results.load(Ordering::Relaxed) {
+                sleep(OPTIONS.lease * 3).await;
+            }
+            Ok(self.up()?.commit(program, commit).await.unwrap())
+        })
+        .await
     }
 
     async fn stop(&self, program: &ProgramId, instance: &Instance) -> io::Result<bool> {
-        Ok(self.up()?.stop(program, instance).await.unwrap())
+        self.call(async { Ok(self.up()?.stop(program, instance).await.unwrap()) })
+            .await
     }
 
     async fn claim(
@@ -196,8 +231,11 @@ impl Storage for Unreliable {
         max_leftovers: usize,
         lease: Duration,
     ) -> io::Result<Vec<ClaimedTask>> {
-        let claimed = self.up()?.claim(program, limit, max_leftovers, lease);
-        Ok(claimed.await.unwrap())
+        self.call(async {
+            let claimed = self.up()?.claim(program, limit, max_leftovers, lease);
+            Ok(claimed.await.unwrap())
+        })
+        .await
     }
 
     async fn reschedule(
@@ -206,11 +244,19 @@ impl Storage for Unreliable {
         delay: Duration,
         attempt: AttemptUse,
     ) -> io::Result<bool> {
-        Ok(self.up()?.reschedule(lease, delay, attempt).await.unwrap())
+        self.call(async {
+            let is_renewal = attempt == AttemptUse::Continues;
+            if is_renewal && self.no_renewals.load(Ordering::Relaxed) {
+                return Err(io::Error::other("no renewals"));
+            }
+            Ok(self.up()?.reschedule(lease, delay, attempt).await.unwrap())
+        })
+        .await
     }
 
     async fn finish(&self, lease: Lease) -> io::Result<bool> {
-        Ok(self.up()?.finish(lease).await.unwrap())
+        self.call(async { Ok(self.up()?.finish(lease).await.unwrap()) })
+            .await
     }
 }
 
@@ -332,6 +378,33 @@ impl Report {
         self
     }
 
+    /// For a race that also decides which of several commands comes first.
+    pub fn in_any_order(mut self) -> Self {
+        self.attempts.sort();
+        self.state.iter_mut().for_each(|state| state.sort());
+        self
+    }
+
+    /// For a race that also decides how many attempts there are.
+    pub fn without_attempts(mut self) -> Self {
+        self.attempts.clear();
+        self
+    }
+
+    /// For a race that also decides what the resume comes before.
+    pub fn without_the_resume(mut self) -> Self {
+        let state = self.state.iter_mut();
+        state.for_each(|state| state.retain(|entry| entry != "resumed done"));
+        self
+    }
+
+    /// Of only this command.
+    pub fn attempts_at(mut self, command: &str) -> Self {
+        let prefix = format!("{command} at ");
+        self.attempts.retain(|attempt| attempt.starts_with(&prefix));
+        self
+    }
+
     /// The second in which each attempt started.
     pub fn starts(&self) -> Vec<u64> {
         let start = |attempt: &String| {
@@ -363,7 +436,9 @@ enum Step {
     Wait(Duration),
     SetDown(bool),
     SetNoLoads(bool),
+    NoRenewals,
     SlowResults,
+    Moment,
     Stop,
     StopFromAnotherProcess,
     Resume,
@@ -478,6 +553,16 @@ impl Setup {
         down.step(Step::SetNoLoads(false))
     }
 
+    /// From now on, no lease can be renewed.
+    pub fn no_renewals(self) -> Self {
+        self.step(Step::NoRenewals)
+    }
+
+    /// In a race, lets up to a few operations of the storage pass.
+    pub fn moment(self) -> Self {
+        self.step(Step::Moment)
+    }
+
     /// From now on, storing the result of a command takes longer than a lease.
     pub fn slow_results(self) -> Self {
         self.step(Step::SlowResults)
@@ -522,7 +607,28 @@ impl Setup {
 
     /// Plays all steps, lets this much more time pass, and reports.
     pub async fn execute(&self, rest: Duration) -> Report {
-        let mut story = Story::new();
+        self.tell(None, rest).await
+    }
+
+    /// Executes it with many seeds. Returns the distinct outcomes, as `outcome` sees them,
+    /// each with the first seed that leads to it.
+    pub async fn race(
+        &self,
+        rest: Duration,
+        outcome: impl Fn(Report) -> Report,
+    ) -> Vec<(u64, Report)> {
+        let mut outcomes: Vec<(u64, Report)> = Vec::new();
+        for seed in 0..RACES {
+            let report = outcome(self.tell(Some(seed), rest).await);
+            if outcomes.iter().all(|(_, known)| *known != report) {
+                outcomes.push((seed, report));
+            }
+        }
+        outcomes
+    }
+
+    async fn tell(&self, seed: Option<u64>, rest: Duration) -> Report {
+        let mut story = Story::new(seed);
         for step in self.steps.clone() {
             story.play(step).await;
         }
@@ -548,9 +654,14 @@ struct Story {
 }
 
 impl Story {
-    fn new() -> Self {
+    fn new(seed: Option<u64>) -> Self {
+        let delays = seed.map(|seed| Arc::new(Mutex::new(StdRng::seed_from_u64(seed))));
+        let storage = Unreliable {
+            delays,
+            ..Unreliable::default()
+        };
         Self {
-            engine: Engine::new(Recorder, Unreliable::default()),
+            engine: Engine::new(Recorder, storage),
             start: Instant::now(),
             attempts: Arc::default(),
             ended: Arc::default(),
@@ -637,6 +748,11 @@ impl Story {
             Step::SetNoLoads(no_loads) => {
                 engine.storage().no_loads.store(no_loads, Ordering::Relaxed);
             }
+            Step::NoRenewals => {
+                let no_renewals = &engine.storage().no_renewals;
+                no_renewals.store(true, Ordering::Relaxed);
+            }
+            Step::Moment => engine.storage().delay(MAX_DELAY * 6).await,
             Step::SlowResults => {
                 let slow_results = &engine.storage().slow_results;
                 slow_results.store(true, Ordering::Relaxed);
@@ -677,6 +793,9 @@ impl Story {
         for worker in self.workers {
             if worker.task.is_finished() {
                 worker.task.await.expect("the worker does not panic");
+            } else {
+                // It must not go on during the next race.
+                worker.task.abort();
             }
         }
         // Also readable while the storage is down.

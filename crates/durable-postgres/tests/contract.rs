@@ -36,7 +36,7 @@ async fn postgres() -> Postgres {
 macro_rules! contract {
     ($($test:ident)*) => {
         mod memory {
-            $(#[tokio::test]
+            $(#[tokio::test(start_paused = true)]
             async fn $test() {
                 super::$test(super::Setup::new(super::Memory::default())).await;
             })*

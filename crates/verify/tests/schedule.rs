@@ -1,5 +1,5 @@
-//! A program that repeats a command every second, on every storage and in real time. The
-//! one in Postgres uses `TEST_DATABASE_URL`, which the tests write to.
+//! A program that repeats a command every second, on every storage. In real time, except
+//! for `Memory`. The one in Postgres uses `TEST_DATABASE_URL`, which the tests write to.
 
 use std::convert::Infallible;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -229,7 +229,7 @@ impl<S: Storage> Setup<S> {
 macro_rules! every_storage {
     ($($test:ident)*) => {
         mod memory {
-            $(#[tokio::test]
+            $(#[tokio::test(start_paused = true)]
             async fn $test() {
                 super::$test(super::Setup::new(super::Memory::default())).await;
             })*

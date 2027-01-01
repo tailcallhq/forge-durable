@@ -13,6 +13,17 @@ use setup::{ONCE, OPTIONS, Report, Setup, TO_THE_END, every_10_seconds, run, sec
 const HOUR: Duration = seconds(3_600);
 const MILLISECOND: Duration = Duration::from_millis(1);
 
+/// Finds nothing by polling, so it has to be woken up.
+const NEVER_POLLS: WorkerOptions = WorkerOptions {
+    poll_interval: HOUR,
+    ..OPTIONS
+};
+
+const ONE_AT_A_TIME: WorkerOptions = WorkerOptions {
+    concurrency: NonZeroUsize::new(1).unwrap(),
+    ..OPTIONS
+};
+
 const PACED: WorkerOptions = WorkerOptions {
     concurrency: NonZeroUsize::new(10).unwrap(),
     takeover_interval: seconds(7),
@@ -1102,4 +1113,140 @@ async fn stores_a_result_without_a_time_limit() {
 
     let expected = Report::default().attempts(["a at 0s"]).state(["a done"]);
     assert_eq!(actual, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_worker_starts_no_more_than_it_has_room_for() {
+    let setup = Setup::new()
+        .start(run("slow"))
+        .worker()
+        .wait(seconds(10))
+        .start(Cmd::batch([run("slow"), run("slow")]));
+
+    let actual = setup.execute(TO_THE_END).await.starts();
+
+    let expected = [0, 10, 100];
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn looks_again_at_an_unreadable_command_after_the_configured_delay() {
+    let setup = Setup::new()
+        .start_unreadable_command()
+        .worker()
+        .wait(seconds(1))
+        .crash();
+
+    let actual = setup.execute(OPTIONS.unreadable_delay).await;
+
+    let expected = Report::default().state([]).queue(["7, attempt 1"]);
+    assert_eq!(actual, expected);
+}
+
+/// No one else may have claimed the command, so its result still counts.
+#[tokio::test(start_paused = true)]
+async fn still_stores_a_result_after_the_end_of_the_lease() {
+    let setup = Setup::new()
+        .slow_results()
+        .no_renewals()
+        .start(run("a"))
+        .worker_with(ONE_AT_A_TIME);
+
+    let actual = setup.execute(TO_THE_END).await;
+
+    let expected = Report::default().attempts(["a at 0s"]).state(["a done"]);
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn race_of_a_new_command_and_a_claim() {
+    let setup = Setup::new().worker_with(NEVER_POLLS).start(run("a"));
+
+    let actual = setup.race(seconds(100), |report| report).await;
+
+    let expected = Report::default().attempts(["a at 0s"]).state(["a done"]);
+    assert_eq!(actual, [(0, expected)]);
+}
+
+/// The stop frees the only slot at once, also if the command is only just claimed.
+#[tokio::test(start_paused = true)]
+async fn race_of_a_stop_and_the_start_of_a_command() {
+    let setup = Setup::new()
+        .start(run("slow"))
+        .worker_with(ONE_AT_A_TIME)
+        .moment()
+        .stop()
+        .start_in("other", run("healthy"));
+
+    let outcome = |report: Report| report.attempts_at("healthy");
+    let actual = setup.race(seconds(50), outcome).await;
+
+    let expected = Report::default().attempts(["healthy at 0s"]).state([]);
+    assert_eq!(actual, [(0, expected)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn race_of_a_resume_and_the_end_of_an_interrupted_command() {
+    let setup = Setup::new()
+        .start(run("slow"))
+        .worker_with(NEVER_POLLS)
+        .wait(seconds(10))
+        .stop()
+        .resume();
+
+    let actual = setup.race(seconds(200), |report| report).await;
+
+    let expected = Report::default()
+        .attempts(["slow at 0s", "slow at 10s"])
+        .state(["resumed done", "slow done"]);
+    assert_eq!(actual, [(0, expected)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn race_of_a_stop_and_a_result() {
+    let setup = Setup::new()
+        .start(run("a>b"))
+        .worker()
+        .worker()
+        .moment()
+        .stop()
+        .moment()
+        .resume();
+
+    let outcome = |report: Report| report.without_attempts().without_the_resume();
+    let actual = setup.race(seconds(100), outcome).await;
+
+    let expected = Report::default().state(["a>b done", "b done"]);
+    assert_eq!(actual, [(0, expected)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn race_of_a_crash_and_a_result() {
+    let setup = Setup::new()
+        .start(run("a>b"))
+        .worker()
+        .worker()
+        .moment()
+        .crash();
+
+    let outcome = |report: Report| report.without_attempts();
+    let actual = setup.race(seconds(200), outcome).await;
+
+    let expected = Report::default().state(["a>b done", "b done"]);
+    assert_eq!(actual, [(0, expected)]);
+}
+
+/// Both change the same instance, so one has to start over from the state of the other.
+#[tokio::test(start_paused = true)]
+async fn race_of_two_results() {
+    let setup = Setup::new()
+        .start(Cmd::batch([run("a"), run("b")]))
+        .worker();
+
+    let actual = setup.race(seconds(100), Report::in_any_order).await;
+
+    let expected = Report::default()
+        .attempts(["a at 0s", "b at 0s"])
+        .state(["a done", "b done"]);
+    assert_eq!(actual, [(0, expected)]);
 }

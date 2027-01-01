@@ -11,5 +11,5 @@ durable-postgres.workspace = true
 pretty_assertions.workspace = true
 serde.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 uuid = { workspace = true, features = ["v4"] }
