@@ -28,7 +28,7 @@ It fails if a check does not end as `check-all` expects: a property breaks, a ch
 
 ## What is modelled
 
-One call of `Storage` is one atomic step in `durable.tla`, `attempts.tla` and `wake.tla`. `locks.tla` looks inside the calls of Postgres. In `lease.tla`, a call takes time, and its statement runs at one moment of it.
+One call of `Storage` is one atomic step in `durable.tla`, `attempts.tla` and `wake.tla`. `locks.tla` and `cancel.tla` look inside the calls of Postgres. In `lease.tla`, a call takes time, and its statement runs at one moment of it.
 
 ### `durable.tla`: the tasks of one instance
 
@@ -132,19 +132,43 @@ All have at most one dropped transaction that holds locks, and one new task in a
 
 It has one command and one other claimer, clocks that run at the same speed, and a worker that reacts to a timer at once. At most one renewal that the worker gave up on can still reach the database. It leaves out a stop or resume of this instance, and what happens once the handler has ended.
 
+### `cancel.tla`: callers that give up halfway
+
+`send_once`, the result of a command, `stop` and `resume` on Postgres, each as its statements and a `COMMIT`, and as often as needed. A call can be dropped or time out at any point. Its connection is then closed: Postgres rolls the transaction back, or completes a `COMMIT` that was already sent. The instance may not exist yet.
+
+| Property | Meaning |
+|---|---|
+| `Once` | the event of `send_once` and the result of the command are applied at most once, however often they are tried again |
+| `NoHalf` | a transaction is stored as a whole or not at all |
+| `OkIsStored` | an event that `send_once` confirmed is in the state |
+| `SendEnds` | `send_once`, tried again, ends at some point, whatever was dropped before |
+| `StopHolds`, `ResumeHolds` | once `stop` or `resume` has returned, with `true` or `false`, the instance is stopped or not, until the same caller calls one of them again: see the known counterexamples |
+
+| Config | Bounds |
+|---|---|
+| `cancel` | 2 senders with the same event id, 2 workers, 1 caller that stops and resumes, 1 dropped transaction at a time |
+| `cancel-dropped2` | the same with 1 sender and 2 dropped transactions at a time |
+| `cancel-live` | `SendEnds` only: 2 senders, 1 worker, no stops, 2 drops in all |
+| `cancel-nodrop` | `cancel` without drops, where `StopHolds` and `ResumeHolds` hold too |
+| `cancel-waits` | both hold with drops, if `stop` and `resume` wait for an open transaction before they answer: 1 sender, 1 worker, 2 dropped transactions at a time |
+
+Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `SendEnds` assumes that Postgres ends a transaction after its connection is closed.
+
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a handler goes on for as long as `OverrunBound` allows.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a handler goes on for as long as `OverrunBound` allows, and `cancel-reach` that a call waits for a dropped transaction.
 
 ## Known counterexamples
 
-Three stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
+Five stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
 
 - **`MidOnce` (`mid-once.cfg`): an event that a running command dispatched can be applied twice within one attempt.** The commit is stored but its answer is lost, so the worker commits the event again. Without a fault it holds (`mid-no-fault.cfg`). The last events of a command are not affected.
 - **`NoStartWhileStopped` (`no-start.cfg`): a command can start after `Engine::stop` has returned.** A worker claims the task, the instance is stopped, and then the handler starts. Nothing that it dispatches is applied, but its side effects happen until the worker notices the stop.
 - **`NoOverlap` (`lease-overlap.cfg`): a command can start again while its handler still runs.** A renewal fails after a while, and `hold` sleeps past the end of the lease before it looks again. Another worker claims the task meanwhile. `lease-overlap-stop.cfg` gets there with quick errors, if a stop of another instance wakes `hold` in between; only the first was tested against the library.
+- **`StopHolds` (`cancel-late-resume.cfg`): an instance can go on after `Engine::stop` has returned `false`.** A `resume` is dropped or times out while its `COMMIT` is on its way. `stop` still sees the old row, which is stopped, so it returns `false` without waiting for that transaction. Then the `COMMIT` takes effect.
+- **`ResumeHolds` (`cancel-late-stop.cfg`): an instance can be stopped after `Engine::resume` has returned `false`.** The same with a dropped `stop`: `resume` reads the old row, which is not stopped.
 
-A fourth one is about a single late statement, and a test of the lease check in the stores showed it too:
+A sixth one is about a single late statement, and a test of the lease check in the stores showed it too:
 
 - **`NoLateRenewal` (`attempts-late-renewal.cfg`): a late renewal of an earlier holder can renew the lease of a later one.** A worker drops its renewal and gives the attempt back, the next claim gets the same number, and only then the renewal reaches the database. It sets the end of the lease to one `lease` of the earlier holder from then on, and changes nothing else. The renewal would have to be on its way for longer than `unreadable_delay`, 60 seconds by default.
 
