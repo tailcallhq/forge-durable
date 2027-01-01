@@ -231,4 +231,4 @@ If a fix makes one of them hold, change its line in `check-all` to `holds`.
 
 ## When the code changes
 
-Comments in the models name the function or SQL file that a step follows. If one of those changes what it does, change the model in the same pull request, run `formal/check-all`, and update the commit above. For a new property, add a break that it catches. A counterexample is a lead: reproduce it with a Rust test before calling it a bug.
+Comments in the models name the function or SQL file that a step follows. If one of those changes what it does, change the model in the same pull request, run `formal/check-all`, and update the commit above. For a new property, add a break that it catches. Let a config that must fail list only the property that `check-all` names: with several, TLC stops at whichever it finds broken first, which can differ from run to run. A counterexample is a lead: reproduce it with a Rust test before calling it a bug.
