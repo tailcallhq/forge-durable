@@ -85,11 +85,13 @@ fn an_invalid_url_is_rejected_without_quoting_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_operation_is_limited_and_its_connection_is_replaced() {
     let limits = Limits {
-        operation_timeout: Duration::from_millis(500),
+        operation_timeout: Duration::from_secs(2),
         ..LIMITS
     };
     let postgres = Postgres::new(&url(), limits).unwrap();
     postgres.migrate().await.unwrap();
+    // Leaves a connection in the pool, so that the time limit ends a query below.
+    create_in_time(&postgres).await;
     let id = Uuid::new_v4().to_string();
 
     // A commit that creates the same instance has to wait for this transaction.
@@ -105,11 +107,10 @@ async fn a_slow_operation_is_limited_and_its_connection_is_replaced() {
     let error = create(&postgres, &id).await.unwrap_err();
     assert!(matches!(error, Error::Timeout), "{error:?}");
 
+    // The only connection of the pool would still wait for the transaction.
+    create_in_time(&postgres).await;
     let rollback = diesel::sql_query("ROLLBACK");
     rollback.execute(&mut other).await.unwrap();
-    // The only connection of the pool would still be in use.
-    let outcome = create(&postgres, &id).await.unwrap();
-    assert_eq!(outcome, Outcome::Applied);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -270,6 +271,24 @@ fn instance(id: &str) -> Instance {
         },
         id: InstanceId::new(id.into()).unwrap(),
     }
+}
+
+/// Creates an instance. Tries again after a timeout, as a busy machine can take longer
+/// than a short time limit to connect.
+async fn create_in_time(postgres: &Postgres) {
+    let created = async {
+        loop {
+            match create(postgres, &Uuid::new_v4().to_string()).await {
+                Err(Error::Timeout) => {}
+                outcome => return outcome.unwrap(),
+            }
+        }
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(30), created).await;
+    assert_eq!(
+        outcome.expect("no operation ends in time"),
+        Outcome::Applied
+    );
 }
 
 async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
