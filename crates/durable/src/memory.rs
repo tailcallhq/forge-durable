@@ -42,7 +42,8 @@ struct StoredTask {
     command: String,
     attempts: u32,
     max_attempts: Option<NonZeroU32>,
-    due_at: Instant,
+    /// How long after the start of the clock.
+    due_at: Duration,
     /// Whether `due_at` is the end of a lease.
     leased: bool,
     /// Whether its instance is stopped, so that no one can claim it.
@@ -59,6 +60,11 @@ impl Default for Memory {
 }
 
 impl Memory {
+    /// The time after this delay, or the latest possible one if that is too far away.
+    fn time_after(&self, delay: Duration) -> Duration {
+        self.created_at.elapsed().saturating_add(delay)
+    }
+
     fn tables(&self) -> MutexGuard<'_, Tables> {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -145,7 +151,7 @@ impl Storage for Memory {
                 command: task.command,
                 attempts: 0,
                 max_attempts: task.max_attempts,
-                due_at: Instant::now() + task.delay,
+                due_at: self.time_after(task.delay),
                 leased: false,
                 is_held: false,
             };
@@ -166,7 +172,7 @@ impl Storage for Memory {
         for task in tables.of_instance(program, instance) {
             task.is_held = true;
             if mem::take(&mut task.leased) {
-                task.due_at = Instant::now();
+                task.due_at = self.time_after(Duration::ZERO);
             }
         }
         Ok(true)
@@ -179,7 +185,7 @@ impl Storage for Memory {
         max_leftovers: usize,
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Infallible> {
-        let now = Instant::now();
+        let now = self.time_after(Duration::ZERO);
         let mut tables = self.tables();
         let mut due: Vec<_> = tables
             .tasks
@@ -193,7 +199,7 @@ impl Storage for Memory {
         let claimed = due.take(limit).map(|(id, task)| {
             let leftover = mem::replace(&mut task.leased, true);
             task.attempts += 1;
-            task.due_at = now + lease;
+            task.due_at = now.saturating_add(lease);
             ClaimedTask {
                 id: *id,
                 instance: task.instance.clone(),
@@ -216,7 +222,7 @@ impl Storage for Memory {
         let Some(task) = tables.leased(lease) else {
             return Ok(false);
         };
-        task.due_at = Instant::now() + delay;
+        task.due_at = self.time_after(delay);
         task.leased = attempt == AttemptUse::Continues;
         if attempt == AttemptUse::Unused {
             task.attempts -= 1;
