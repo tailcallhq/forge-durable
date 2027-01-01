@@ -106,6 +106,7 @@ check attempts attempts-once holds
 check attempts attempts-count holds
 check attempts attempts-break-tryagain StartLimit
 check attempts attempts-break-leased OnlyTheHolder
+check attempts attempts-break-slowdrop OnlyStartsCount
 # A known counterexample: see README.md.
 check attempts attempts-late-renewal NoLateRenewal
 

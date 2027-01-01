@@ -187,6 +187,20 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 return self.reschedule(task, delay, AttemptUse::Unused).await;
             }
         };
+        // Before `hold` can send a renewal: one that arrives late could renew the lease of
+        // the next claim, which gets the same attempt number.
+        if leased_at.elapsed() >= self.options.lease {
+            tracing::warn!(
+                task = %task.id,
+                attempt = task.attempt,
+                lease = ?self.options.lease,
+                claim = ?leased_at.elapsed(),
+                "did not start a command, as the claim took longer than the lease",
+            );
+            return self
+                .reschedule(task, Duration::ZERO, AttemptUse::Unused)
+                .await;
+        }
         // A handler that always has work ready uses up the budget that Tokio gives a task
         // for each poll. What runs beside it must go on without one.
         let mut held = Box::pin(unconstrained(self.hold(task.lease(), leased_at, stops)));
