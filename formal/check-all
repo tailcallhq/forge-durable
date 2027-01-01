@@ -1,0 +1,103 @@
+#!/bin/sh
+# Runs the checks and compares how each one ends with what is expected: formal/check-all [quick]
+# `quick` leaves out the longer ones. Exits with 0 only if all end as expected.
+# The output of each check, with its counterexample, is in formal/.cache/results.
+set -u
+here=$(cd "$(dirname "$0")" && pwd) || exit 2
+out=$here/.cache/results
+mkdir -p "$out" || exit 2
+bad=0
+
+report() { # <as-expected|UNEXPECTED> <config> <what is expected> <details>
+  [ "$1" = as-expected ] || bad=1
+  printf '%-11s %-23s %-40s %s\n' "$1" "$2" "$3" "$4"
+}
+
+check() { # <module> <config> <"holds", or the property that must fail>
+  log=$out/$2.out
+  "$here/tlc" "$1.tla" "$2.cfg" >"$log" 2>&1
+  code=$?
+  verdict=UNEXPECTED
+  case $3 in
+    holds) [ $code = 0 ] && grep -q 'No error has been found' "$log" && verdict=as-expected ;;
+    AllDone) [ $code = 13 ] && grep -q 'Temporal properties were violated' "$log" && verdict=as-expected ;;
+    *) { [ $code = 12 ] || [ $code = 13 ]; } && grep -q "property $3 is violated\|Invariant $3 is violated" "$log" &&
+      verdict=as-expected ;;
+  esac
+  expected=$3
+  [ "$3" = holds ] || expected="$3 fails"
+  found=$(grep 'distinct states found' "$log" | tail -1 | sed 's/.* generated.*, \([0-9,]* distinct states\) found.*/\1/')
+  took=$(sed -n 's/^Finished in \(.*\) at .*/\1/p' "$log")
+  report $verdict "$2" "$expected" "exit $code, $found, $took"
+}
+
+# Without and with the view, the same views must be reached.
+compare_views() {
+  for config in viewcheck-full viewcheck-view; do
+    "$here/tlc" viewcheck.tla $config.cfg >"$out/$config.out" 2>&1 || { report UNEXPECTED $config holds "exit $?"; return; }
+    # TLC may break a long value over several lines.
+    awk '/^<< *"V"/ { if (v) print v; v = $0; next } v && /^ / { v = v $0; next }
+      { if (v) print v; v = "" } END { if (v) print v }' "$out/$config.out" | tr -d ' ' | sort -u >"$out/$config.views"
+  done
+  count=$(wc -l <"$out/viewcheck-full.views" | tr -d ' ')
+  verdict=UNEXPECTED
+  [ "$count" -gt 1 ] && cmp -s "$out/viewcheck-full.views" "$out/viewcheck-view.views" && verdict=as-expected
+  report $verdict viewcheck "same views with and without VIEW" "$count views"
+}
+
+check durable small holds
+check durable three holds
+check durable mid-no-fault holds
+check durable view-stops holds
+check durable view-chain holds
+# Broken on purpose: each takes out one check of the code.
+check durable break-lease Fenced
+check durable break-version NoEventLost
+check durable break-held NoClaimWhileStopped
+check durable break-stoplease NoClaimWhileStopped
+check durable break-attempts AttemptLimit
+check durable break-remove ResultOnce
+check durable break-eventid ResultOnce
+check durable break-queue NoCommandLost
+check durable break-stopcheck OnlyResumeEndsStop
+check durable break-stopversion OnlyResumeEndsStop
+check durable break-release-live AllDone
+check durable view-break-lease Fenced
+check durable view-break-held NoClaimWhileStopped
+check durable view-break-stoplease NoClaimWhileStopped
+check durable view-break-attempts AttemptLimit
+check durable view-break-remove ResultOnce
+check durable view-break-eventid ResultOnce
+check durable view-break-queue NoCommandLost
+check durable view-break-stopcheck OnlyResumeEndsStop
+# Known counterexamples of the code as it is: see README.md.
+check durable mid-once MidOnce
+check durable no-start NoStartWhileStopped
+
+check attempts attempts holds
+check attempts attempts-once holds
+check attempts attempts-count holds
+check attempts attempts-break-tryagain StartLimit
+check attempts attempts-break-leased OnlyTheHolder
+
+check wake wake-small holds
+check wake wake-slow holds
+check wake wake-nopace holds
+check wake wake-break-late AtOnce
+check wake wake-break-resume AtOnce
+check wake wake-break-nomin PollBound
+# Must fail, to show that a wait as long as the bound is reached.
+check wake wake-reach NeverPolls
+
+if [ "${1:-}" != quick ]; then
+  compare_views
+  check durable view-two holds
+  check durable live holds
+  check durable view-chain-stops holds
+  check durable view-stops3 holds
+  check attempts attempts-large holds
+  check wake wake-longpace holds
+  check wake wake-two holds
+  check wake wake-conc2 holds
+fi
+exit $bad

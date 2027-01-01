@@ -1,5 +1,7 @@
 //! Limits, errors and migrations. Uses the Postgres of `TEST_DATABASE_URL`.
 
+use std::fmt::Debug;
+use std::future::Future;
 use std::time::Duration;
 
 use diesel::QueryableByName;
@@ -163,6 +165,101 @@ async fn a_lease_can_be_renewed_while_the_result_waits_for_the_instance() {
     };
     let (outcome, renewed) = tokio::join!(postgres.commit(&program, result), renew);
     assert_eq!((outcome.unwrap(), renewed), (Outcome::Applied, true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_commit_does_not_block_the_instance_for_others() {
+    let ours = Postgres::new(&url(), LIMITS).unwrap();
+    let theirs = Postgres::new(&url(), LIMITS).unwrap();
+    ours.migrate().await.unwrap();
+    let id = Uuid::new_v4().to_string();
+
+    let mut other = begin(&insert(&id)).await;
+    cancel_once_blocked(create(&ours, &id), &mut other).await;
+    rollback(&mut other).await;
+
+    // Another process, so another pool. `Conflict` is fine: then ours was stored.
+    let outcome = create(&theirs, &id).await;
+    assert!(
+        matches!(outcome, Ok(Outcome::Applied | Outcome::Conflict)),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_stop_does_not_block_the_instance_for_others() {
+    let ours = Postgres::new(&url(), LIMITS).unwrap();
+    let theirs = Postgres::new(&url(), LIMITS).unwrap();
+    ours.migrate().await.unwrap();
+    let id = Uuid::new_v4().to_string();
+    create(&ours, &id).await.unwrap();
+
+    let lock = format!("SELECT FROM durable.instances WHERE id = '{id}' FOR UPDATE");
+    let mut other = begin(&lock).await;
+    let (program, instance) = (program(), instance(&id));
+    cancel_once_blocked(ours.stop(&program, &instance), &mut other).await;
+    rollback(&mut other).await;
+
+    // It never got to its COMMIT, so the instance still runs.
+    assert!(theirs.stop(&program, &instance).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_cancelled_operations_do_not_use_up_the_pool() {
+    let postgres = Postgres::new(&url(), LIMITS).unwrap();
+    postgres.migrate().await.unwrap();
+    let id = Uuid::new_v4().to_string();
+
+    let mut other = begin(&insert(&id)).await;
+    // Some are cancelled while they connect, others while they wait for the lock.
+    for millis in (0..100).step_by(5) {
+        let limit = Duration::from_millis(millis);
+        let cancelled = tokio::time::timeout(limit, create(&postgres, &id)).await;
+        assert!(cancelled.is_err());
+    }
+    rollback(&mut other).await;
+
+    let outcome = create(&postgres, &id).await.unwrap();
+    assert_eq!(outcome, Outcome::Applied);
+}
+
+/// Another transaction, which makes ours wait as any commit to the instance can.
+async fn begin(statement: &str) -> AsyncPgConnection {
+    let mut connection = AsyncPgConnection::establish(&url()).await.unwrap();
+    for statement in ["BEGIN", statement] {
+        let query = diesel::sql_query(statement);
+        query.execute(&mut connection).await.unwrap();
+    }
+    connection
+}
+
+/// Drops the operation once it waits for the transaction of `other`.
+async fn cancel_once_blocked<T: Debug>(
+    operation: impl Future<Output = T>,
+    other: &mut AsyncPgConnection,
+) {
+    let blocked = async {
+        let waiting = "SELECT FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+        while diesel::sql_query(waiting).execute(other).await.unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        ended = operation => panic!("it did not wait: {ended:?}"),
+        () = blocked => {}
+    }
+}
+
+async fn rollback(connection: &mut AsyncPgConnection) {
+    let rollback = diesel::sql_query("ROLLBACK");
+    rollback.execute(connection).await.unwrap();
+}
+
+fn insert(id: &str) -> String {
+    format!(
+        "INSERT INTO durable.instances (program, org_id, user_id, id, version, state)
+        VALUES ('test-database', 'org', 'user', '{id}', 1, '0')"
+    )
 }
 
 fn instance(id: &str) -> Instance {

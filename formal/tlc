@@ -1,0 +1,40 @@
+#!/bin/sh
+# One check: formal/tlc <module.tla> <config.cfg> [TLC options]. Both files are in formal/models.
+# Needs Java 11 or later ($JAVA_HOME or the PATH), curl, sha256sum and timeout. Downloads TLC once.
+# Limits: 4 GB heap, 4 threads, and 5 minutes, or fewer with TLC_SECONDS.
+set -u
+version=1.7.4
+sum=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+[ $# -ge 2 ] || { sed -n '2,4s/^# //p' "$0"; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd) || exit 2
+module=$1 config=$2
+shift 2
+seconds=${TLC_SECONDS:-300}
+[ "$seconds" -ge 1 ] && [ "$seconds" -le 300 ] || { echo "TLC_SECONDS must be 1 to 300" >&2; exit 2; }
+java=java
+[ -z "${JAVA_HOME:-}" ] || java=$JAVA_HOME/bin/java
+
+cache=$here/.cache
+jar=$cache/tla2tools-$version.jar
+mkdir -p "$cache" || exit 2
+valid() { echo "$sum  $1" | sha256sum --check --status 2>/dev/null; }
+if ! valid "$jar"; then
+  new=$(mktemp "$cache/download.XXXXXX") || exit 2
+  url=https://github.com/tlaplus/tlaplus/releases/download/v$version/tla2tools.jar
+  if ! curl -fsSL --retry 3 -o "$new" "$url" || ! valid "$new"; then
+    rm -f "$new"
+    echo "could not download TLC $version with the right checksum" >&2
+    exit 2
+  fi
+  mv "$new" "$jar" || exit 2
+fi
+
+states=$(mktemp -d "$cache/states.XXXXXX") || exit 2
+trap 'rm -rf "$states"' EXIT
+trap 'exit 130' INT TERM
+cd "$here/models" || exit 2
+nice -n 10 timeout -k 10 "$seconds" "$java" -Xmx4g -XX:+UseParallelGC -XX:ParallelGCThreads=4 \
+  -jar "$jar" -workers 4 -metadir "$states" -config "$config" "$@" "$module"
+code=$?
+case $code in 124 | 137) echo "STOPPED BY THE TIME LIMIT: this check shows nothing" ;; esac
+exit $code
