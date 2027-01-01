@@ -34,7 +34,8 @@ Init == /\ pc = "claiming" /\ db = 0 /\ loc = L /\ nap = 0 /\ age = 0 /\ ran = "
 \* claim.sql
 ClaimRuns == /\ pc = "claiming" /\ ran = "no" /\ ran' = "yes" /\ db' = L
              /\ UNCHANGED <<pc, loc, nap, age, late, taken, over>>
-\* Worker::start gets the tasks, process polls the handler and hold begins with a sleep.
+\* Worker::start gets the tasks, hold begins with a sleep, and process reads the state (check_state) and
+\* then polls the handler. Here the handler runs at once, as after a quick read: a slow one only starts it later.
 ClaimAnswer == /\ pc = "claiming" /\ ran = "yes"
                /\ IF Mode = "deadline" /\ loc = 0
                   THEN pc' = "dropped" /\ nap' = 0

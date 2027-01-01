@@ -139,8 +139,9 @@ Claim(j, t) ==
   /\ job' = [LoseJobs({t}) EXCEPT ![j] = [t |-> t, own |-> TRUE]]
   /\ op' = LoseOps(op, {t})
   /\ UNCHANGED <<stopped, row, ilock, tlock, kept>>
-\* worker.rs, process: a failed attempt goes back to the queue (reschedule.sql), and a command
-\* without events is removed (remove_task.sql).
+\* worker.rs, process: a failed attempt, or one given back as the state cannot be read, goes back to the
+\* queue (reschedule.sql), and a command without events is removed (remove_task.sql). The read of the state
+\* before a start (check_state) is no step: it takes no lock, and the renewal beside it is polled.
 Single(j, k) == LET t == job[j].t IN
   /\ t # None /\ op[j].k = "none" /\ CanGet
   /\ job[j].own => tlock[t] = None

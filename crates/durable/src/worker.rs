@@ -55,18 +55,18 @@ pub struct WorkerOptions {
     pub backoff_factor: NonZeroU32,
     #[builder(default = Duration::from_secs(300))]
     pub max_backoff: Duration,
-    /// The wait before it looks again at a command that it cannot read, probably of a
-    /// newer release.
+    /// The wait before it looks again at a command that it cannot read, or whose instance
+    /// has a state that it cannot read, probably of a newer release.
     #[builder(default = Duration::from_secs(60))]
     pub unreadable_delay: Duration,
     /// How many events it applies in one commit while their handler still runs.
     #[builder(default = NonZeroUsize::new(100).unwrap())]
     pub max_event_batch: NonZeroUsize,
-    /// How long it tries to store the result of a task. If it cannot renew the lease
-    /// meanwhile, another worker may repeat the task anyway.
+    /// How long it tries to store the result of a task, or to read the state before it
+    /// starts one. If it cannot renew the lease meanwhile, another worker may take over.
     #[builder(default = Duration::from_secs(30))]
     pub store_timeout: Duration,
-    /// The wait before it tries again to store a result.
+    /// The wait before it tries again to store a result or to read the state.
     #[builder(default = Duration::from_secs(1))]
     pub store_retry_interval: Duration,
 }
@@ -190,6 +190,21 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         // A handler that always has work ready uses up the budget that Tokio gives a task
         // for each poll. What runs beside it must go on without one.
         let mut held = Box::pin(unconstrained(self.hold(task.lease(), lease_end, stops)));
+        let readable = tokio::select! {
+            biased;
+            readable = self.check_state(task) => readable,
+            () = &mut held => {
+                tracing::warn!(task = %task.id, "dropped a task before its command started");
+                return Ok(());
+            }
+        };
+        if let Err(error) = readable {
+            log_error(task, &error, "left a task, as it cannot read the state");
+            // A renewal must not wait with a connection that this needs.
+            drop(held);
+            let delay = self.options.unreadable_delay;
+            return self.reschedule(task, delay, AttemptUse::Unused).await;
+        }
         let max_attempts = task.max_attempts.unwrap_or(self.options.max_attempts).get();
         if task.attempt > max_attempts {
             let event = self.engine.program().failed(command, Failure::Interrupted);
@@ -227,6 +242,21 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 let command = serde_json::from_str(&task.command).map_err(Error::Decode)?;
                 let event = self.engine.program().failed(command, failure);
                 self.finish(task, &[event], held).await
+            }
+        }
+    }
+
+    /// Fails if this release cannot read the state of the instance, so that it could not
+    /// store the result of the command either. Waits for the end of a short outage.
+    async fn check_state(&self, task: &ClaimedTask) -> Result<(), Error<S::Error>> {
+        let deadline = Instant::now() + self.options.store_timeout;
+        loop {
+            match self.engine.state(&task.instance).await {
+                Err(error @ Error::Storage(_)) if Instant::now() < deadline => {
+                    log_error(task, &error, "will try again to read the state");
+                    sleep(self.options.store_retry_interval).await;
+                }
+                result => return result.map(|_| ()),
             }
         }
     }
@@ -323,9 +353,9 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         stored.await.map(|_| ())
     }
 
-    /// Tries for a while, so that a short outage does not throw away work that is done.
-    /// Without events, it only removes the task. Returns whether the lease was still held:
-    /// if not, nothing is stored.
+    /// Tries for a while, so that a short outage does not throw away work that is done. An
+    /// error of the JSON would stay, so it is returned at once. Without events, it only
+    /// removes the task. Returns whether the lease was still held: if not, nothing is stored.
     async fn store(
         &self,
         task: &ClaimedTask,
@@ -343,7 +373,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             };
             match result {
                 Err(Error::Stopped) => return Ok(false),
-                Err(error) if Instant::now() < deadline => {
+                Err(error @ Error::Storage(_)) if Instant::now() < deadline => {
                     log_error(task, &error, "will try again to store the result of a task");
                     sleep(self.options.store_retry_interval).await;
                 }
