@@ -12,7 +12,7 @@ use durable::{
     Storage, UserId,
 };
 use durable_postgres::{Error, Limits, Postgres};
-use pretty_assertions::assert_eq;
+use pretty_assertions::{assert_eq, assert_ne};
 use uuid::Uuid;
 
 const LIMITS: Limits = Limits {
@@ -111,6 +111,37 @@ async fn a_slow_operation_is_limited_and_its_connection_is_replaced() {
     create_in_time(&postgres).await;
     let rollback = diesel::sql_query("ROLLBACK");
     rollback.execute(&mut other).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connection_of_a_slow_operation_does_not_go_back_to_the_pool() {
+    let limits = Limits {
+        operation_timeout: Duration::from_secs(2),
+        ..LIMITS
+    };
+    let id = Uuid::new_v4().to_string();
+    // Names the connections of this pool, to find them in Postgres.
+    let separator = if url().contains('?') { '&' } else { '?' };
+    let named = format!("{}{separator}application_name={id}", url());
+    let postgres = Postgres::new(&named, limits).unwrap();
+    postgres.migrate().await.unwrap();
+    create_in_time(&postgres).await;
+    let mut other = begin(&insert(&id)).await;
+    assert_ne!(count_connections(&mut other, &id).await, 0);
+
+    let error = create(&postgres, &id).await.unwrap_err();
+    assert!(matches!(error, Error::Timeout), "{error:?}");
+    // Postgres notices a closed connection only once its statement ends.
+    rollback(&mut other).await;
+
+    // The pool is not used again, as it would then replace a broken connection itself.
+    let closed = async {
+        while count_connections(&mut other, &id).await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let closed = tokio::time::timeout(Duration::from_secs(30), closed).await;
+    closed.expect("the connection is still open");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -249,6 +280,12 @@ async fn cancel_once_blocked<T: Debug>(
         ended = operation => panic!("it did not wait: {ended:?}"),
         () = blocked => {}
     }
+}
+
+/// How many connections with this application name Postgres has.
+async fn count_connections(connection: &mut AsyncPgConnection, name: &str) -> usize {
+    let named = format!("SELECT FROM pg_stat_activity WHERE application_name = '{name}'");
+    diesel::sql_query(named).execute(connection).await.unwrap()
 }
 
 async fn rollback(connection: &mut AsyncPgConnection) {
