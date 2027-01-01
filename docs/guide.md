@@ -33,6 +33,12 @@ Nothing removes instances or the event ids of `send_once` yet. A worker reports 
 
 `WorkerOptions::builder()` has every setting of a worker, each with a default. Set only what your service needs to change. The settings of a store, such as the timeouts of Postgres, are arguments of that store.
 
+### How long a lease lasts
+
+A worker renews a lease `lease_renewals` times before it ends, at even distances: with the default options, 10 and 20 seconds into a lease of 30. If a renewal fails, or a claim or a renewal is slow, it spreads the renewals that are still due over the time that is left. Once the lease ends, it drops the command.
+
+So a call of the storage must fail well before the lease ends, or there is no time to try again. Limit a call, such as with `operation_timeout` of Postgres, to `lease / (lease_renewals + 1)` or less: 10 seconds with the default options. Keep `lease_renewals` at 2 or more, as with 1 there is no second try. A shorter limit leaves more time for the next tries, and a longer `lease` survives a longer outage, but then another worker also takes over later after a crash.
+
 ## Stop and resume
 
 `engine.stop(&instance)` interrupts one instance of any program, from any process. Once it returns:
