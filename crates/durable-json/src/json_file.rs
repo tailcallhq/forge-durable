@@ -1,3 +1,5 @@
+use std::io;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,6 +7,7 @@ use std::time::Duration;
 use durable::{
     AttemptUse, ClaimedTask, Commit, Instance, Lease, Outcome, ProgramId, Snapshot, Storage,
 };
+use tokio::task::{JoinError, spawn_blocking};
 
 use crate::error::Error;
 use crate::file;
@@ -32,13 +35,24 @@ impl JsonFile {
         change: impl FnOnce(&mut Tables) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let path = self.path.clone();
-        // Not in the task: a caller that gives up while it waits must not change anything
-        // later, when another call may have returned already.
+        // Not in the blocking call, which a shutdown would wait for. And a caller that gives
+        // up while it waits must not change anything later, when another call may have
+        // returned already.
         let lock = file::lock(&path, self.lock_retry).await?;
-        // A task goes on when the caller is dropped, so no change stops halfway.
-        tokio::spawn(async move { file::update(&path, lock, change).await })
-            .await
-            .expect("a change does not panic")
+        // Releases the lock in any case: when it ends, or when a shutdown drops it unstarted.
+        unblock(move || file::update(&path, lock, change)).await
+    }
+}
+
+/// Runs code that blocks. Once started, it runs to its end, also when the caller is
+/// dropped or the runtime shuts down. A shutdown before that is an error.
+async fn unblock<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    match spawn_blocking(run).await.map_err(JoinError::try_into_panic) {
+        Ok(result) => result,
+        Err(Ok(panic)) => resume_unwind(panic),
+        Err(Err(cancelled)) => Err(io::Error::from(cancelled).into()),
     }
 }
 
@@ -50,7 +64,8 @@ impl Storage for JsonFile {
         program: &ProgramId,
         instance: &Instance,
     ) -> Result<Option<Snapshot>, Error> {
-        let tables = file::read(&self.path).await?;
+        let path = self.path.clone();
+        let tables = unblock(move || file::read(&path)).await?;
         Ok(tables.load(program, instance))
     }
 

@@ -263,3 +263,73 @@ fn a_shutdown_in_the_middle_of_changes_ends_and_leaves_a_readable_file() {
     let expected = vec![shutdown; 30];
     assert_eq!(actual, expected);
 }
+
+/// Starts an instance of its own, so that every commit writes.
+fn small_commit(id: u64) -> Commit {
+    Commit {
+        instance: instance(&id.to_string()),
+        ..commit("1")
+    }
+}
+
+/// Commits one after another, so that a change is always under way.
+async fn commit_until_it_fails(storage: JsonFile) -> Error {
+    let mut n = 1;
+    loop {
+        if let Err(error) = storage.commit(&program(), small_commit(n)).await {
+            return error;
+        }
+        n += 1;
+    }
+}
+
+/// Ends runtimes in the middle of changes, each a little later. Returns for each one
+/// whether another runtime can change the file afterwards.
+fn can_change_after(end: fn(Runtime)) -> Vec<bool> {
+    let can_change = |delay| {
+        let setup = Setup::new();
+        let runtime = Runtime::new().unwrap();
+        runtime.spawn(commit_until_it_fails(setup.storage()));
+        sleep(delay);
+        end(runtime);
+        let (storage, program) = (setup.storage(), program());
+        let commit = storage.commit(&program, small_commit(0));
+        let commit = async { timeout(Duration::from_secs(5), commit).await };
+        let in_time = Runtime::new().unwrap().block_on(commit);
+        in_time.is_ok_and(|outcome| outcome.is_ok())
+    };
+    let delays = (20..40).map(Duration::from_millis);
+    delays.map(can_change).collect()
+}
+
+#[test]
+fn a_dropped_runtime_does_not_keep_the_lock() {
+    let actual = can_change_after(drop);
+
+    let expected = vec![true; 20];
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_runtime_that_does_not_wait_for_its_changes_does_not_keep_the_lock() {
+    let actual = can_change_after(Runtime::shutdown_background);
+
+    let expected = vec![true; 20];
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_change_on_a_runtime_that_is_gone_is_an_error() {
+    let setup = Setup::new();
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle().clone();
+    let commits = commit_until_it_fails(setup.storage());
+    // Outside the runtime, so that the shutdown does not drop the caller.
+    let caller = spawn(move || handle.block_on(commits));
+    sleep(Duration::from_millis(20));
+    drop(runtime);
+
+    let actual = caller.join().expect("the caller does not panic");
+
+    assert!(matches!(actual, Error::Io(_)), "{actual:?}");
+}

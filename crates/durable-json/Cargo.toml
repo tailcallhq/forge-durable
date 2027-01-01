@@ -10,7 +10,7 @@ serde.workspace = true
 # `raw_value` keeps states and commands byte for byte.
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs"] }
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]

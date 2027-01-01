@@ -1,42 +1,37 @@
 use std::ffi::OsString;
-use std::fs::TryLockError;
-use std::io;
-use std::mem::ManuallyDrop;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::fs::{self, File};
-use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 
 use crate::error::Error;
 use crate::tables::Tables;
 
 /// Reads without a lock: the file is only ever replaced as a whole.
-pub async fn read(path: &Path) -> Result<Tables, Error> {
-    decode(&read_text(path).await?)
+pub fn read(path: &Path) -> Result<Tables, Error> {
+    decode(&read_text(path)?)
 }
 
-/// Applies a change under the lock of [`lock`], and then releases it. Must run in a task
-/// of its own: if it is dropped halfway, the lock stays until the process ends.
-pub async fn update<T>(
+/// Applies a change under the lock of [`lock`], and then releases it. Not async, so that
+/// nothing can drop it halfway: a write that goes on must not meet the next one.
+pub fn update<T>(
     path: &Path,
-    lock: std::fs::File,
+    lock: File,
     change: impl FnOnce(&mut Tables) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    // Not released when dropped halfway, as when the runtime shuts down: a write that
-    // Tokio has started goes on, and must not meet the write of the next one.
-    let lock = ManuallyDrop::new(lock);
-    let result = update_locked(path, change).await;
-    drop(ManuallyDrop::into_inner(lock));
+    let result = update_locked(path, change);
+    drop(lock);
     result
 }
 
 /// Locks a file of its own, because replacing the locked file would lose the lock. The
 /// system releases it when the file closes, also after a crash.
-pub async fn lock(path: &Path, retry: Duration) -> io::Result<std::fs::File> {
+pub async fn lock(path: &Path, retry: Duration) -> io::Result<File> {
     // Tokio's own file has no locks.
-    let file = File::create(beside(path, ".lock")).await?.into_std().await;
+    let file = tokio::fs::File::create(beside(path, ".lock")).await?;
+    let file = file.into_std().await;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -48,23 +43,23 @@ pub async fn lock(path: &Path, retry: Duration) -> io::Result<std::fs::File> {
 }
 
 /// Writes only if something changed, as most claims find nothing.
-async fn update_locked<T>(
+fn update_locked<T>(
     path: &Path,
     change: impl FnOnce(&mut Tables) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let before = read_text(path).await?;
+    let before = read_text(path)?;
     let mut tables = decode(&before)?;
     let result = change(&mut tables)?;
     let after = serde_json::to_string_pretty(&tables).map_err(Error::Encode)?;
     if after != before {
-        replace(path, &after).await?;
+        replace(path, &after)?;
     }
     Ok(result)
 }
 
 /// A missing file is an empty store.
-async fn read_text(path: &Path) -> io::Result<String> {
-    match fs::read_to_string(path).await {
+fn read_text(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         read => read,
     }
@@ -78,21 +73,18 @@ fn decode(text: &str) -> Result<Tables, Error> {
 }
 
 /// A crash leaves either the old content or the new, never a part of it.
-async fn replace(path: &Path, text: &str) -> io::Result<()> {
+fn replace(path: &Path, text: &str) -> io::Result<()> {
     let new = beside(path, ".new");
-    let mut file = File::create(&new).await?;
-    file.write_all(text.as_bytes()).await?;
-    // Tokio writes in the background, and only this reports a failure of it.
-    file.flush().await?;
-    file.sync_all().await?;
-    fs::rename(&new, path).await?;
+    let mut file = File::create(&new)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&new, path)?;
 
     // The rename itself survives a power failure only once the directory is synced.
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
-    let directory = File::open(parent.unwrap_or(Path::new("."))).await?;
-    directory.sync_all().await
+    File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
 }
 
 fn beside(path: &Path, suffix: &str) -> PathBuf {
