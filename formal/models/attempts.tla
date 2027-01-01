@@ -9,7 +9,7 @@
 (* or ended, without time. Faults are not counted: only attempts are, by Cap.*)
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS Old,         \* workers of a release that cannot read the command
+CONSTANTS Old,         \* workers of a release that cannot read the command or the state
           New,         \* workers that can
           MaxAttempts, \* of the command
           Cap,         \* the highest attempt number that is explored
@@ -75,22 +75,26 @@ Claim(x) ==
   /\ \E answered \in {TRUE} \cup (IF Faults THEN {FALSE} ELSE {}) :
        w' = [y \in Workers |->
               IF y = x /\ answered
-              THEN [pc |-> IF x \in Old THEN "old" ELSE "start", a |-> attempts + 1, cur |-> TRUE]
+              THEN [pc |-> "start", a |-> attempts + 1, cur |-> TRUE]
               ELSE [w[y] EXCEPT !.cur = FALSE]]
   /\ UNCHANGED <<held, starts, results, bad>>
 
 Become(x, pc) == w' = [w EXCEPT ![x] = IF pc = "idle" THEN Idle ELSE [@ EXCEPT !.pc = pc]]
 
-\* Worker::process, a command it cannot read: one call, not repeated after an error, and no renewal beside it.
+\* Worker::process: it cannot read the command or the state (check_state), also because the storage
+\* fails for store_timeout. The lease is renewed until then, except for a command it cannot read.
+CannotRead(x) == /\ w[x].pc = "start" /\ (x \in Old \/ Faults) /\ Become(x, "unread")
+                 /\ UNCHANGED <<row, late, starts, results, bad>>
+\* Then one call, not repeated after an error, and no renewal beside it.
 Unread(x) ==
-  /\ w[x].pc = "old" /\ UNCHANGED starts
+  /\ w[x].pc = "unread" /\ UNCHANGED starts
   /\ \/ /\ Run("unused", w[x].a, w[x].cur) /\ UNCHANGED late
-        /\ Become(x, "idle") \/ ("tryagain" \in Break /\ Become(x, "old"))
+        /\ Become(x, "idle") \/ ("tryagain" \in Break /\ Become(x, "unread"))
      \/ Send("unused", x) /\ Become(x, "idle")
 
-\* Worker::process
+\* Worker::process, once check_state has read the state
 Start(x) ==
-  /\ w[x].pc = "start"
+  /\ w[x].pc = "start" /\ x \in New
   /\ IF w[x].a > MaxAttempts THEN Become(x, "final") /\ UNCHANGED <<starts, bad>>
      ELSE /\ Become(x, "run") /\ starts' = starts + 1
           /\ bad' = IF ~Faults /\ MaxStops = 0 /\ w[x].a # starts + 1
@@ -118,10 +122,10 @@ Finish(x) == /\ w[x].pc = "final" /\ UNCHANGED starts
                    /\ Become(x, "idle") \/ (Faults /\ UNCHANGED w)
                 \/ Send("final", x) /\ UNCHANGED w
 
-\* Worker::hold. Refused: the handler is dropped, but not a result (Worker::finish).
-Renew(x) == /\ w[x].pc \in {"run", "final"} /\ UNCHANGED starts
+\* Worker::hold. Refused: the handler or the read before it is dropped, but not a result (Worker::finish).
+Renew(x) == /\ w[x].pc \in {"start", "run", "final"} /\ UNCHANGED starts
             /\ \/ /\ Run("renew", w[x].a, w[x].cur) /\ UNCHANGED late
-                  /\ IF ~Passes(w[x].a) /\ w[x].pc = "run" THEN Become(x, "idle") ELSE UNCHANGED w
+                  /\ IF ~Passes(w[x].a) /\ w[x].pc # "final" THEN Become(x, "idle") ELSE UNCHANGED w
                \/ Send("renew", x) /\ UNCHANGED w
 
 \* A crash, a store_timeout, a lease that is over by the holder's own clock.
@@ -136,20 +140,23 @@ Stop    == /\ MaxStops > 0 /\ st # "gone" /\ ~held /\ held' = TRUE
 Resume  == /\ held /\ held' = FALSE
            /\ UNCHANGED <<st, attempts, expired, w, late, starts, results, bad>>
 
-Next == \/ \E x \in Workers : \/ Claim(x) \/ Unread(x) \/ Start(x) \/ Return(x) \/ Retry(x)
+Next == \/ \E x \in Workers : \/ Claim(x) \/ CannotRead(x) \/ Unread(x) \/ Start(x) \/ Return(x) \/ Retry(x)
                               \/ Mid(x) \/ Finish(x) \/ Renew(x) \/ Quit(x)
         \/ \E r \in late : Arrive(r)
         \/ Expire \/ Stop \/ Resume
 
 ----------------------------------------------------------------------------
-\* No statement of an earlier holder passes the check of the lease, and (config
+\* No statement of an earlier holder passes the check of the lease, except for a renewal, and (config
 \* `attempts-count`, without faults) only attempts that started are counted.
-OnlyTheHolder == bad = {}
+OnlyTheHolder == bad \subseteq {"renew"}
+\* Stronger than what holds: see ../README.md.
+NoLateRenewal == "renew" \notin bad
 StartLimit    == starts <= MaxAttempts
 ResultOnce    == results <= 1 /\ (st = "gone" <=> results = 1)
-\* Why it holds: who still has a statement to send never has the number of a new lease.
+\* Why it holds: who still has a statement to send never has the number of a new lease. A renewal that
+\* was dropped before the attempt was given back can have it.
 Handles == {[a |-> w[x].a, cur |-> w[x].cur] : x \in {y \in Workers : w[y].pc # "idle"}}
-             \cup {[a |-> r.a, cur |-> r.cur] : r \in late}
+             \cup {[a |-> r.a, cur |-> r.cur] : r \in {s \in late : s.k # "renew"}}
 StaleBelow == st # "gone" => \A h \in Handles :
                 ~h.cur => h.a < attempts \/ (h.a = attempts /\ st = "queued")
 Symmetry == Permutations(Old) \cup Permutations(New)

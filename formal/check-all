@@ -106,6 +106,8 @@ check attempts attempts-once holds
 check attempts attempts-count holds
 check attempts attempts-break-tryagain StartLimit
 check attempts attempts-break-leased OnlyTheHolder
+# A known counterexample: see README.md.
+check attempts attempts-late-renewal NoLateRenewal
 
 check wake wake-small holds
 check wake wake-slow holds
@@ -115,6 +117,32 @@ check wake wake-break-resume AtOnce
 check wake wake-break-nomin PollBound
 # Must fail, to show that a wait as long as the bound is reached.
 check wake wake-reach NeverPolls
+
+check locks locks-small holds
+check locks locks-jobs2 holds
+check locks locks-pool1 holds
+check locks locks-pool2 holds
+check locks locks-break-taskfirst NoStuck
+check locks locks-break-keepheld NoStuck
+check locks locks-break-staysopen NoStuck
+check locks locks-break-onestatement StopReachesAll
+# Must fail, to show that these waits happen.
+check locks locks-reach-row NeverWaitsForRow
+check locks locks-reach-dropped NeverWaitsForDropped
+
+check lease lease holds
+check lease lease-more holds
+check lease lease-long holds
+check lease lease-quick holds
+check lease lease-deadline holds
+check lease lease-deadline-long holds
+check lease lease-break-notimeout OverrunBound
+check lease lease-break-fromanswer LocalIsSafe
+# Must fail, to show that the bound is reached.
+check lease lease-reach NeverFullNap
+# Known counterexamples of the code as it is: see README.md.
+check lease lease-overlap NoOverlap
+check lease lease-overlap-stop NoOverlap
 
 if [ "${1:-}" != quick ]; then
   compare_views
@@ -126,6 +154,8 @@ if [ "${1:-}" != quick ]; then
   check wake wake-longpace holds
   check wake wake-two holds
   check wake wake-conc2 holds
+  check locks locks-callers2 holds
+  check locks locks-insts2 holds
 fi
 echo "part $part of $parts: ran $ran of $seen checks"
 [ $ran -gt 0 ] || bad=1
