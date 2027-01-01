@@ -10,3 +10,4 @@ path = "lib.rs"
 
 [dev-dependencies]
 gh-workflow.workspace = true
+serde_json.workspace = true
