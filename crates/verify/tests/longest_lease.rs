@@ -70,31 +70,61 @@ fn instance(id: &str) -> Instance {
     }
 }
 
-#[tokio::test]
-async fn claims_and_renews_the_longest_lease() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("store.json");
-    let engine = Engine::new(Log, JsonFile::new(path, Duration::from_millis(2)));
-    let (ours, other) = (instance("ours"), instance("other"));
-    engine.send(&other, "idle".into()).await.unwrap();
-    engine.send(&ours, "start".into()).await.unwrap();
+/// A file of its own, with an instance that does nothing.
+struct Setup {
+    engine: Engine<Log, JsonFile>,
+    idle: Instance,
+    _dir: tempfile::TempDir,
+}
 
-    let has_events = async |count| {
-        while engine.state(&ours).await.unwrap().unwrap().len() < count {
+impl Setup {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonFile::new(dir.path().join("store.json"), Duration::from_millis(2));
+        let (engine, idle) = (Engine::new(Log, file), instance("idle"));
+        engine.send(&idle, "idle".into()).await.unwrap();
+        Self {
+            engine,
+            idle,
+            _dir: dir,
+        }
+    }
+
+    async fn wait_for_events(&self, instance: &Instance, count: usize) -> Vec<String> {
+        loop {
+            let events = self.engine.state(instance).await.unwrap().unwrap();
+            if events.len() >= count {
+                return events;
+            }
             sleep(Duration::from_millis(5)).await;
         }
-    };
-    let finished = async {
-        has_events(2).await;
-        // Any stop makes the worker renew all its leases at once.
-        assert!(engine.stop(&other).await.unwrap());
-        has_events(3).await;
-    };
-    let worker = Worker::new(engine.clone(), Slow, OPTIONS);
-    timeout(Duration::from_secs(20), worker.run(finished))
-        .await
-        .expect("the command did not finish");
+    }
 
-    let state = engine.state(&ours).await.unwrap().unwrap();
-    assert_eq!(state, ["start", "running", "done"]);
+    /// Sends the event, and lets a worker renew its leases while the command runs. Returns
+    /// the events once the command is done.
+    async fn execute(&self, event: &str) -> Vec<String> {
+        let ours = instance("ours");
+        self.engine.send(&ours, event.into()).await.unwrap();
+        let finished = async {
+            self.wait_for_events(&ours, 2).await;
+            // Any stop makes the worker renew all its leases at once.
+            self.engine.stop(&self.idle).await.unwrap();
+            self.wait_for_events(&ours, 3).await;
+        };
+        let worker = Worker::new(self.engine.clone(), Slow, OPTIONS);
+        timeout(Duration::from_secs(20), worker.run(finished))
+            .await
+            .expect("the command did not finish");
+        self.wait_for_events(&ours, 3).await
+    }
+}
+
+#[tokio::test]
+async fn claims_and_renews_the_longest_lease() {
+    let setup = Setup::new().await;
+
+    let actual = setup.execute("start").await;
+
+    let expected = ["start", "running", "done"];
+    assert_eq!(actual, expected);
 }

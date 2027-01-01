@@ -1,17 +1,20 @@
 //! What every `durable::Storage` must do, run against each of them. The one in
 //! Postgres uses `TEST_DATABASE_URL`, which the tests write to.
 
-use std::num::NonZeroU32;
+mod setup;
+
 use std::time::{Duration, UNIX_EPOCH};
 
-use durable::{
-    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, Lease, Memory, NewTask, OrgId,
-    Outcome, Owner, ProgramId, Snapshot, Storage, UserId,
-};
+use durable::Outcome::{Applied, Conflict, Ignored};
+use durable::{Memory, Storage};
 use durable_json::JsonFile;
 use durable_postgres::{Limits, Postgres};
-use pretty_assertions::{assert_eq, assert_ne};
-use uuid::Uuid;
+use pretty_assertions::assert_eq;
+use setup::{
+    Base, BusyStop, FIRST, LONG, Operation, Reply, Report, SECOND, Setup, claim, claim_for,
+    claim_with_leftovers, claimed, commit, finish, give_back, instance, look, renew, renew_for,
+    resume, retry, stop, stop_of, task,
+};
 
 const LIMITS: Limits = Limits {
     operation_timeout: Duration::from_secs(5),
@@ -21,9 +24,6 @@ const LIMITS: Limits = Limits {
 
 const LOCK_RETRY: Duration = Duration::from_millis(2);
 
-/// Longer than any test takes.
-const LONG: Duration = Duration::from_secs(600);
-
 async fn postgres() -> Postgres {
     let url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
@@ -32,14 +32,13 @@ async fn postgres() -> Postgres {
     postgres
 }
 
-/// Defines each test for every storage. Each one gets a program id of its own, which
-/// keeps it apart from other tests and runs in the same database.
+/// Defines each test for every storage.
 macro_rules! contract {
     ($($test:ident)*) => {
         mod memory {
             $(#[tokio::test]
             async fn $test() {
-                super::$test(&super::Memory::default(), &super::program()).await;
+                super::$test(super::Setup::new(super::Memory::default())).await;
             })*
         }
 
@@ -49,683 +48,834 @@ macro_rules! contract {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("store.json");
                 let storage = super::JsonFile::new(path, super::LOCK_RETRY);
-                super::$test(&storage, &super::program()).await;
+                super::$test(super::Setup::new(storage)).await;
             })*
         }
 
         mod postgres {
             $(#[tokio::test(flavor = "multi_thread")]
             async fn $test() {
-                super::$test(&super::postgres().await, &super::program()).await;
+                super::$test(super::Setup::new(super::postgres().await)).await;
             })*
         }
     };
 }
 
 contract! {
-    loads_what_was_committed
+    an_instance_without_a_commit_has_no_state
+    keeps_the_first_state_byte_for_byte
+    keeps_a_changed_state_byte_for_byte
+    refuses_to_create_an_instance_twice
     refuses_a_commit_on_an_old_version
+    refuses_a_commit_on_an_unknown_version
     takes_a_named_event_once
-    keeps_owners_and_programs_apart
-    claims_each_task_once_in_order
-    claims_a_delayed_task_only_when_due
+    another_instance_takes_an_event_with_the_same_id
+    keeps_instances_of_an_owner_apart
+    keeps_users_of_an_org_apart
+    keeps_orgs_of_a_user_apart
+    keeps_programs_apart
+    finds_no_state_of_another_owner
+    claims_tasks_of_every_owner
+    claims_tasks_in_order_up_to_the_limit
+    claims_a_task_as_it_was_queued
+    a_delayed_task_cannot_be_claimed
+    claims_a_delayed_task_when_its_delay_is_over
     a_task_is_never_due_before_its_time
-    takes_the_longest_delay
-    takes_the_longest_lease
-    gives_a_task_to_another_worker_when_its_lease_ends
+    the_longest_delay_never_ends
+    a_retry_can_take_the_longest_delay
+    the_longest_lease_never_ends
+    a_renewal_can_take_the_longest_lease
+    a_task_with_the_longest_lease_can_be_finished
+    another_worker_gets_a_task_when_its_lease_ends
+    a_lost_lease_cannot_finish_the_task
+    a_lost_lease_cannot_reschedule_the_task
+    a_lost_lease_cannot_commit_a_result
+    a_lost_lease_does_not_harm_the_next_one
     renewing_extends_a_lease
-    reschedules_a_task
-    limits_leftovers_and_claims_them_first
-    only_a_task_whose_lease_ended_is_a_leftover
+    a_retry_is_a_new_attempt
+    a_retry_waits_for_its_delay
+    an_unused_attempt_does_not_count
+    claims_no_leftovers_if_none_are_allowed
+    claims_leftovers_before_other_tasks
+    the_limit_includes_leftovers
+    a_task_whose_renewed_lease_ends_is_a_leftover
+    a_leftover_that_is_retried_is_none_any_more
     a_commit_completes_its_task
-    a_refused_commit_changes_nothing
+    a_commit_completes_its_task_once
+    a_refused_result_changes_nothing
+    a_refused_result_keeps_the_lease
+    a_refused_event_changes_nothing
+    a_refused_event_does_not_use_up_its_id
     finishes_a_task
-    concurrent_commits_apply_one_at_a_time
+    finishes_a_task_once
+    only_one_of_many_concurrent_commits_creates_an_instance
+    only_one_of_many_concurrent_commits_changes_an_instance
     concurrent_claims_share_no_task
-    an_event_of_a_running_command_needs_its_lease
-    stopping_ends_leases_and_holds_tasks
+    an_event_of_a_running_command_keeps_its_lease
+    an_event_counts_until_another_worker_has_the_task
+    an_event_without_a_lease_is_ignored
+    a_stop_holds_all_tasks
+    a_second_stop_changes_nothing
+    a_resume_on_another_version_is_refused
+    a_resume_releases_the_tasks
+    a_lease_from_before_a_stop_cannot_be_renewed
+    a_lease_from_before_a_stop_cannot_finish_the_task
+    a_lease_from_before_a_stop_cannot_commit_a_result
     a_stop_refuses_commits_from_before_it
+    commits_from_before_a_stop_leave_no_tasks
     stops_only_one_instance
+    an_unknown_instance_cannot_be_stopped
+    an_instance_of_another_program_cannot_be_stopped
     a_stop_wins_against_concurrent_work
 }
 
-fn program() -> ProgramId {
-    ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap()
+async fn an_instance_without_a_commit_has_no_state(setup: Setup<impl Storage>) {
+    let actual = setup.execute(look()).await;
+
+    let expected = Report::new(Reply::Nothing);
+    assert_eq!(actual, expected);
 }
 
-fn instance(org: &str, user: &str, id: &str) -> Instance {
-    Instance {
-        owner: Owner {
-            org_id: OrgId::new(org.into()).unwrap(),
-            user_id: UserId::new(user.into()).unwrap(),
-        },
-        id: InstanceId::new(id.into()).unwrap(),
-    }
+/// JSONB would refuse this state.
+async fn keeps_the_first_state_byte_for_byte(setup: Setup<impl Storage>) {
+    let state = r#"{"text":"\u0000"}"#;
+
+    let actual = setup.execute(commit(state)).await;
+
+    let expected = Report::new(Reply::Commit(Applied)).state(state);
+    assert_eq!(actual, expected);
 }
 
-fn commit(base: Option<i64>, state: &str) -> Commit {
-    Commit {
-        instance: instance("org", "user", "1"),
-        base,
-        state: state.into(),
-        tasks: Vec::new(),
-        cause: Cause::Unnamed,
-    }
+/// JSONB would reorder this state.
+async fn keeps_a_changed_state_byte_for_byte(setup: Setup<impl Storage>) {
+    let state = r#"{"b":1, "a":1.10}"#;
+    let setup = setup.with(commit("0"));
+
+    let actual = setup.execute(commit(state)).await;
+
+    let expected = Report::new(Reply::Commit(Applied)).state(state);
+    assert_eq!(actual, expected);
 }
 
-fn task(command: &str) -> NewTask {
-    NewTask {
-        id: Uuid::now_v7(),
-        command: command.into(),
-        delay: Duration::ZERO,
-        max_attempts: None,
-    }
+async fn refuses_to_create_an_instance_twice(setup: Setup<impl Storage>) {
+    let setup = setup.with(commit("1"));
+
+    let actual = setup.execute(commit("2").based_on(Base::Nothing)).await;
+
+    let expected = Report::new(Reply::Commit(Conflict)).state("1");
+    assert_eq!(actual, expected);
 }
 
-/// Starts the instance of [`commit`] with these tasks.
-async fn queue<S: Storage>(storage: &S, program: &ProgramId, tasks: Vec<NewTask>) {
-    let commit = Commit {
-        tasks,
-        ..commit(None, "0")
-    };
-    let outcome = storage.commit(program, commit).await.unwrap();
-    assert_eq!(outcome, Outcome::Applied);
+async fn refuses_a_commit_on_an_old_version(setup: Setup<impl Storage>) {
+    let setup = setup.with(commit("1")).with(commit("2"));
+
+    let actual = setup.execute(commit("3").based_on(Base::Previous)).await;
+
+    let expected = Report::new(Reply::Commit(Conflict)).state("2");
+    assert_eq!(actual, expected);
 }
 
-async fn claim_one<S: Storage>(storage: &S, program: &ProgramId, lease: Duration) -> ClaimedTask {
-    let mut tasks = storage.claim(program, 10, 10, lease).await.unwrap();
-    assert_eq!(tasks.len(), 1);
-    tasks.remove(0)
+async fn refuses_a_commit_on_an_unknown_version(setup: Setup<impl Storage>) {
+    let setup = setup.with(commit("1"));
+
+    let actual = setup.execute(commit("2").based_on(Base::Unknown)).await;
+
+    let expected = Report::new(Reply::Commit(Conflict)).state("1");
+    assert_eq!(actual, expected);
 }
 
-async fn renew<S: Storage>(storage: &S, lease: Lease) -> bool {
-    let renewed = storage.reschedule(lease, LONG, AttemptUse::Continues);
-    renewed.await.unwrap()
+async fn takes_a_named_event_once(setup: Setup<impl Storage>) {
+    let setup = setup.with(commit("1").named());
+
+    let actual = setup.execute(commit("2").named()).await;
+
+    let expected = Report::new(Reply::Commit(Ignored)).state("1");
+    assert_eq!(actual, expected);
 }
 
-async fn state<S: Storage>(storage: &S, program: &ProgramId) -> Option<Snapshot> {
-    let instance = instance("org", "user", "1");
-    storage.load(program, &instance).await.unwrap()
+async fn another_instance_takes_an_event_with_the_same_id(setup: Setup<impl Storage>) {
+    let setup = setup.with(commit("1").named());
+    let other = instance("org", "user", "2");
+
+    let actual = setup.execute(commit("2").named().to(other)).await;
+
+    let expected = Report::new(Reply::Commit(Applied)).state("2");
+    assert_eq!(actual, expected);
 }
 
-async fn loads_what_was_committed<S: Storage>(storage: &S, program: &ProgramId) {
-    assert_eq!(state(storage, program).await, None);
+async fn keeps_instances_of_an_owner_apart(setup: Setup<impl Storage>) {
+    let other = instance("org", "user", "2");
+    let setup = setup.with(commit("1").to(other));
 
-    // Kept byte for byte: JSONB would refuse the first and reorder the second.
-    for json in [r#"{"text":"\u0000"}"#, r#"{"b":1, "a":1.10}"#] {
-        let base = state(storage, program).await.map(|s| s.version);
-        let outcome = storage.commit(program, commit(base, json)).await.unwrap();
-        assert_eq!(outcome, Outcome::Applied);
+    let actual = setup.execute(commit("2").based_on(Base::Nothing)).await;
 
-        let stored = state(storage, program).await.unwrap();
-        assert_eq!(stored.state.as_str(), json);
-        assert_ne!(Some(stored.version), base);
-    }
+    let expected = Report::new(Reply::Commit(Applied)).state("2");
+    assert_eq!(actual, expected);
 }
 
-async fn refuses_a_commit_on_an_old_version<S: Storage>(storage: &S, program: &ProgramId) {
-    storage.commit(program, commit(None, "1")).await.unwrap();
-    let old = state(storage, program).await.unwrap().version;
-    storage
-        .commit(program, commit(Some(old), "2"))
-        .await
-        .unwrap();
+async fn keeps_users_of_an_org_apart(setup: Setup<impl Storage>) {
+    let other = instance("org", "user2", "1");
+    let setup = setup.with(commit("1").to(other));
 
-    for base in [None, Some(old), Some(old + 100)] {
-        let outcome = storage.commit(program, commit(base, "3")).await.unwrap();
-        assert_eq!(outcome, Outcome::Conflict, "{base:?}");
-    }
-    assert_eq!(state(storage, program).await.unwrap().state.as_str(), "2");
+    let actual = setup.execute(commit("2").based_on(Base::Nothing)).await;
+
+    let expected = Report::new(Reply::Commit(Applied)).state("2");
+    assert_eq!(actual, expected);
 }
 
-async fn takes_a_named_event_once<S: Storage>(storage: &S, program: &ProgramId) {
-    let named = |base, state: &str| Commit {
-        cause: Cause::Named(Uuid::nil()),
-        ..commit(base, state)
-    };
-    let first = storage.commit(program, named(None, "1")).await.unwrap();
-    assert_eq!(first, Outcome::Applied);
+async fn keeps_orgs_of_a_user_apart(setup: Setup<impl Storage>) {
+    let other = instance("org2", "user", "1");
+    let setup = setup.with(commit("1").to(other));
 
-    let stored = state(storage, program).await.unwrap();
-    let repeat = named(Some(stored.version), "2");
-    let repeated = storage.commit(program, repeat.clone()).await.unwrap();
-    assert_eq!(repeated, Outcome::Ignored);
-    assert_eq!(state(storage, program).await, Some(stored));
+    let actual = setup.execute(commit("2").based_on(Base::Nothing)).await;
 
-    let other = Commit {
-        instance: instance("org", "user", "2"),
-        base: None,
-        ..repeat
-    };
-    let other = storage.commit(program, other).await.unwrap();
-    assert_eq!(other, Outcome::Applied);
+    let expected = Report::new(Reply::Commit(Applied)).state("2");
+    assert_eq!(actual, expected);
 }
 
-async fn keeps_owners_and_programs_apart<S: Storage>(storage: &S, program: &ProgramId) {
-    let other_program = ProgramId::new(format!("{}-2", program.as_str())).unwrap();
-    let cases = [
-        (program, instance("org", "user", "1")),
-        (program, instance("org", "user", "2")),
-        (program, instance("org", "user2", "1")),
-        (program, instance("org2", "user", "1")),
-        (&other_program, instance("org", "user", "1")),
-    ];
-    for (n, &(program, ref instance)) in cases.iter().enumerate() {
-        assert_eq!(storage.load(program, instance).await.unwrap(), None);
-        let commit = Commit {
-            instance: instance.clone(),
-            tasks: vec![task(&n.to_string())],
-            ..commit(None, &n.to_string())
-        };
-        let outcome = storage.commit(program, commit).await.unwrap();
-        assert_eq!(outcome, Outcome::Applied);
-    }
+async fn keeps_programs_apart(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).switch_program();
+    let commit = commit("2").based_on(Base::Nothing).queues([task("2")]);
 
-    for (n, &(program, ref instance)) in cases.iter().enumerate() {
-        let stored = storage.load(program, instance).await.unwrap().unwrap();
-        assert_eq!(stored.state.as_str(), n.to_string());
-    }
-    let mut claimed = storage.claim(program, 10, 10, LONG).await.unwrap();
-    claimed.sort_by(|a, b| a.command.as_str().cmp(b.command.as_str()));
-    let instances: Vec<_> = claimed.into_iter().map(|task| task.instance).collect();
-    let expected: Vec<_> = cases[..4].iter().map(|(_, i)| i.clone()).collect();
-    assert_eq!(instances, expected);
-    let other = claim_one(storage, &other_program, LONG).await;
-    assert_eq!(other.command.as_str(), "4");
+    let actual = setup.execute(commit).await;
+
+    let expected = Report::new(Reply::Commit(Applied))
+        .state("2")
+        .claimable(["2"]);
+    assert_eq!(actual, expected);
 }
 
-async fn claims_each_task_once_in_order<S: Storage>(storage: &S, program: &ProgramId) {
-    let max_attempts = NonZeroU32::new(1);
-    let first = NewTask {
-        max_attempts,
-        ..task(r#""\u0000""#)
-    };
-    let id = first.id;
-    queue(storage, program, vec![first, task("2"), task("3")]).await;
+async fn finds_no_state_of_another_owner(setup: Setup<impl Storage>) {
+    let setup = setup
+        .with(commit("1").to(instance("org", "user", "2")))
+        .with(commit("2").to(instance("org", "user2", "1")))
+        .with(commit("3").to(instance("org2", "user", "1")));
 
-    let claimed = storage.claim(program, 2, 2, LONG).await.unwrap();
-    let expected = ClaimedTask {
-        id,
-        instance: instance("org", "user", "1"),
-        command: r#""\u0000""#.into(),
-        attempt: 1,
-        max_attempts,
-        leftover: false,
-    };
-    assert_eq!(claimed[0], expected);
-    assert_eq!(claimed[1].command.as_str(), "2");
-    assert_eq!(claimed[1].max_attempts, None);
-    assert_eq!(claimed.len(), 2);
+    let actual = setup.execute(look()).await;
 
-    assert_eq!(
-        claim_one(storage, program, LONG).await.command.as_str(),
-        "3"
-    );
-    assert_eq!(
-        storage.claim(program, 10, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    let expected = Report::new(Reply::Nothing);
+    assert_eq!(actual, expected);
 }
 
-async fn claims_a_delayed_task_only_when_due<S: Storage>(storage: &S, program: &ProgramId) {
+async fn claims_tasks_of_every_owner(setup: Setup<impl Storage>) {
+    let setup = one_task_for_each_owner(setup);
+
+    let actual = setup.execute(claim(10)).await;
+
+    let expected = Report::new(claimed([
+        "1",
+        "2 (of org/user/2)",
+        "3 (of org/user2/1)",
+        "4 (of org2/user/1)",
+    ]))
+    .state("0");
+    assert_eq!(actual, expected);
+}
+
+/// Four instances, whose ids differ in one part each.
+fn one_task_for_each_owner<S: Storage>(setup: Setup<S>) -> Setup<S> {
+    let queue = |command| commit("0").queues([task(command)]);
+    setup
+        .with(queue("1").to(instance("org", "user", "1")))
+        .with(queue("2").to(instance("org", "user", "2")))
+        .with(queue("3").to(instance("org", "user2", "1")))
+        .with(queue("4").to(instance("org2", "user", "1")))
+}
+
+async fn claims_tasks_in_order_up_to_the_limit(setup: Setup<impl Storage>) {
+    let setup = setup.queue(["1", "2", "3"].map(task));
+
+    let actual = setup.execute(claim(2)).await;
+
+    let expected = Report::new(claimed(["1", "2"])).state("0").claimable(["3"]);
+    assert_eq!(actual, expected);
+}
+
+async fn claims_a_task_as_it_was_queued(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task(r#""\u0000""#).max_attempts(1)]);
+
+    let actual = setup.execute(claim(1)).await;
+
+    let expected = Report::new(claimed([r#""\u0000" (at most 1)"#])).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn a_delayed_task_cannot_be_claimed(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1").after(LONG)]);
+
+    let actual = setup.execute(claim(1)).await;
+
+    let expected = Report::new(claimed([])).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn claims_a_delayed_task_when_its_delay_is_over(setup: Setup<impl Storage>) {
     let delay = Duration::from_millis(300);
-    let later = NewTask {
-        delay: LONG,
-        ..task("1")
-    };
-    let soon = NewTask { delay, ..task("2") };
-    queue(storage, program, vec![later, soon]).await;
+    let setup = setup
+        .queue([task("1").after(delay)])
+        .with(Operation::Wait(delay));
 
-    tokio::time::sleep(delay).await;
-    let claimed = claim_one(storage, program, LONG).await;
-    assert_eq!(claimed.command.as_str(), "2");
+    let actual = setup.execute(claim(1)).await;
+
+    let expected = Report::new(claimed(["1"])).state("0");
+    assert_eq!(actual, expected);
 }
 
 /// So a schedule cannot run twice for the same time, which is always a full second.
-async fn a_task_is_never_due_before_its_time<S: Storage>(storage: &S, program: &ProgramId) {
-    let now = storage.now();
-    let since_1970 = now.duration_since(UNIX_EPOCH).unwrap();
-    let due_at = UNIX_EPOCH + Duration::from_secs(since_1970.as_secs() + 1);
-    let delay = due_at.duration_since(now).unwrap();
-    queue(storage, program, vec![NewTask { delay, ..task("1") }]).await;
+async fn a_task_is_never_due_before_its_time(setup: Setup<impl Storage>) {
+    let since_1970 = setup.now().duration_since(UNIX_EPOCH).unwrap();
+    let due_at = UNIX_EPOCH + Duration::from_secs(since_1970.as_secs() + 2);
+    let setup = setup.queue([task("1").due_at(due_at)]);
 
-    while storage.claim(program, 1, 1, LONG).await.unwrap().is_empty() {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    let claimed_at = storage.now();
-    assert!(claimed_at >= due_at);
-    assert!(claimed_at < due_at + Duration::from_secs(5));
+    let actual = setup.first_claim_at().await;
+
+    let expected = due_at..due_at + Duration::from_secs(5);
+    assert!(expected.contains(&actual), "{actual:?} not in {expected:?}");
 }
 
-async fn gives_a_task_to_another_worker_when_its_lease_ends<S: Storage>(
-    storage: &S,
-    program: &ProgramId,
-) {
-    queue(storage, program, vec![task("1")]).await;
-    let first = claim_one(storage, program, Duration::ZERO).await;
-    let second = claim_one(storage, program, LONG).await;
-    assert_eq!(second.id, first.id);
-    assert_eq!(second.attempt, 2);
+async fn the_longest_delay_never_ends(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1").after(Duration::MAX), task("2")]);
 
-    let lease = first.lease();
-    assert!(!storage.finish(lease).await.unwrap());
-    let rescheduled = storage.reschedule(lease, Duration::ZERO, AttemptUse::Counts);
-    assert!(!rescheduled.await.unwrap());
-    let late = complete(storage, program, lease).await;
-    assert_eq!(late, Outcome::Ignored);
+    let actual = setup.execute(claim(10)).await;
 
-    assert!(renew(storage, second.lease()).await);
+    let expected = Report::new(claimed(["2"])).state("0");
+    assert_eq!(actual, expected);
 }
 
-async fn renewing_extends_a_lease<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
-    let task = claim_one(storage, program, Duration::ZERO).await;
+async fn a_retry_can_take_the_longest_delay(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim(1);
 
-    assert!(renew(storage, task.lease()).await);
-    assert_eq!(
-        storage.claim(program, 10, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    let actual = setup.execute(retry(FIRST, Duration::MAX)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
 }
 
-async fn reschedules_a_task<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
+async fn the_longest_lease_never_ends(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]);
 
-    for (attempt, usage) in [
-        (1, AttemptUse::Counts),
-        (2, AttemptUse::Unused),
-        (2, AttemptUse::Counts),
-    ] {
-        let task = claim_one(storage, program, LONG).await;
-        assert_eq!(task.attempt, attempt);
-        let rescheduled = storage.reschedule(task.lease(), Duration::ZERO, usage);
-        assert!(rescheduled.await.unwrap());
-    }
+    let actual = setup.execute(claim_for(1, Duration::MAX)).await;
 
-    let task = claim_one(storage, program, LONG).await;
-    let rescheduled = storage.reschedule(task.lease(), LONG, AttemptUse::Counts);
-    assert!(rescheduled.await.unwrap());
-    assert_eq!(
-        storage.claim(program, 10, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    let expected = Report::new(claimed(["1"])).state("0");
+    assert_eq!(actual, expected);
 }
 
-async fn limits_leftovers_and_claims_them_first<S: Storage>(storage: &S, program: &ProgramId) {
+async fn a_renewal_can_take_the_longest_lease(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim_and_crash(1);
+
+    let actual = setup.execute(renew_for(FIRST, Duration::MAX)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn a_task_with_the_longest_lease_can_be_finished(setup: Setup<impl Storage>) {
+    let setup = setup
+        .queue([task("1")])
+        .with(claim_for(1, Duration::MAX))
+        .with(renew_for(FIRST, Duration::MAX));
+
+    let actual = setup.execute(finish(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn another_worker_gets_a_task_when_its_lease_ends(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim_and_crash(1);
+
+    let actual = setup.execute(claim(1)).await;
+
+    let expected = Report::new(claimed(["1 (attempt 2, leftover)"])).state("0");
+    assert_eq!(actual, expected);
+}
+
+/// The first lease on the task ended, and another worker has the second one.
+fn lose_the_first_lease<S: Storage>(setup: Setup<S>) -> Setup<S> {
+    setup.queue([task("1")]).claim_and_crash(1).claim(1)
+}
+
+async fn a_lost_lease_cannot_finish_the_task(setup: Setup<impl Storage>) {
+    let setup = lose_the_first_lease(setup);
+
+    let actual = setup.execute(finish(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(false)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn a_lost_lease_cannot_reschedule_the_task(setup: Setup<impl Storage>) {
+    let setup = lose_the_first_lease(setup);
+
+    let actual = setup.execute(retry(FIRST, Duration::ZERO)).await;
+
+    let expected = Report::new(Reply::Done(false)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn a_lost_lease_cannot_commit_a_result(setup: Setup<impl Storage>) {
+    let setup = lose_the_first_lease(setup);
+    let result = commit("1").completes(FIRST).queues([task("2")]);
+
+    let actual = setup.execute(result).await;
+
+    let expected = Report::new(Reply::Commit(Ignored)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn a_lost_lease_does_not_harm_the_next_one(setup: Setup<impl Storage>) {
+    let setup = lose_the_first_lease(setup)
+        .with(finish(FIRST))
+        .with(retry(FIRST, Duration::ZERO))
+        .with(commit("1").completes(FIRST));
+
+    let actual = setup.execute(renew(SECOND)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn renewing_extends_a_lease(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim_and_crash(1);
+
+    let actual = setup.execute(renew(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn a_retry_is_a_new_attempt(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim(1);
+
+    let actual = setup.execute(retry(FIRST, Duration::ZERO)).await;
+
+    let expected = Report::new(Reply::Done(true))
+        .state("0")
+        .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+async fn a_retry_waits_for_its_delay(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim(1);
+
+    let actual = setup.execute(retry(FIRST, LONG)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn an_unused_attempt_does_not_count(setup: Setup<impl Storage>) {
+    let setup = setup
+        .queue([task("1")])
+        .claim(1)
+        .with(retry(FIRST, Duration::ZERO))
+        .claim(1);
+
+    let actual = setup.execute(give_back(SECOND)).await;
+
+    let expected = Report::new(Reply::Done(true))
+        .state("0")
+        .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+/// The first three of six tasks.
+fn leave_three_of_six_tasks<S: Storage>(setup: Setup<S>) -> Setup<S> {
     let tasks = ["1", "2", "3", "4", "5", "6"].map(task);
-    queue(storage, program, tasks.into()).await;
-    let left = storage.claim(program, 3, 0, Duration::ZERO).await.unwrap();
-    assert_eq!(left.len(), 3);
-
-    for (limit, max_leftovers, expected) in [
-        (1, 0, &[("4", false)][..]),
-        (2, 1, &[("1", true), ("5", false)]),
-        (1, 2, &[("2", true)]),
-        (10, 0, &[("6", false)]),
-        (10, 10, &[("3", true)]),
-    ] {
-        let claimed = storage.claim(program, limit, max_leftovers, LONG);
-        let claimed = claimed.await.unwrap();
-        let claimed: Vec<_> = claimed
-            .iter()
-            .map(|task| (task.command.as_str(), task.leftover))
-            .collect();
-        assert_eq!(claimed, expected);
-    }
+    setup.queue(tasks).claim_and_crash(3)
 }
 
-async fn only_a_task_whose_lease_ended_is_a_leftover<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
+async fn claims_no_leftovers_if_none_are_allowed(setup: Setup<impl Storage>) {
+    let setup = leave_three_of_six_tasks(setup);
 
-    for (usage, leftover) in [
-        (AttemptUse::Counts, false),
-        (AttemptUse::Unused, false),
-        (AttemptUse::Continues, true),
-    ] {
-        let task = claim_one(storage, program, LONG).await;
-        let rescheduled = storage.reschedule(task.lease(), Duration::ZERO, usage);
-        assert!(rescheduled.await.unwrap());
-        let task = claim_one(storage, program, LONG).await;
-        assert_eq!(task.leftover, leftover, "{usage:?}");
-        let rescheduled = storage.reschedule(task.lease(), Duration::ZERO, AttemptUse::Counts);
-        assert!(rescheduled.await.unwrap());
-    }
+    let actual = setup.execute(claim_with_leftovers(10, 0)).await;
+
+    let expected = Report::new(claimed(["4", "5", "6"])).state("0").claimable([
+        "1 (attempt 2, leftover)",
+        "2 (attempt 2, leftover)",
+        "3 (attempt 2, leftover)",
+    ]);
+    assert_eq!(actual, expected);
 }
 
-/// Commits the outcome of a task, which also queues the task "4".
-async fn complete<S: Storage>(storage: &S, program: &ProgramId, lease: Lease) -> Outcome {
-    let base = state(storage, program).await.map(|s| s.version);
-    let commit = Commit {
-        cause: Cause::Task(lease),
-        tasks: vec![task("4")],
-        ..commit(base, "1")
-    };
-    storage.commit(program, commit).await.unwrap()
+async fn claims_leftovers_before_other_tasks(setup: Setup<impl Storage>) {
+    let setup = leave_three_of_six_tasks(setup);
+
+    let actual = setup.execute(claim_with_leftovers(2, 1)).await;
+
+    let expected = Report::new(claimed(["1 (attempt 2, leftover)", "4"]))
+        .state("0")
+        .claimable([
+            "2 (attempt 2, leftover)",
+            "3 (attempt 2, leftover)",
+            "5",
+            "6",
+        ]);
+    assert_eq!(actual, expected);
 }
 
-async fn a_commit_completes_its_task<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
-    let lease = claim_one(storage, program, Duration::ZERO).await.lease();
+async fn the_limit_includes_leftovers(setup: Setup<impl Storage>) {
+    let setup = leave_three_of_six_tasks(setup);
 
-    let first = complete(storage, program, lease).await;
-    assert_eq!(first, Outcome::Applied);
-    assert_eq!(state(storage, program).await.unwrap().state.as_str(), "1");
-    let repeated = complete(storage, program, lease).await;
-    assert_eq!(repeated, Outcome::Ignored);
+    let actual = setup.execute(claim_with_leftovers(1, 2)).await;
 
-    // The completed task is gone, and the next one is there once.
-    assert_eq!(
-        claim_one(storage, program, LONG).await.command.as_str(),
-        "4"
-    );
+    let expected = Report::new(claimed(["1 (attempt 2, leftover)"]))
+        .state("0")
+        .claimable([
+            "2 (attempt 2, leftover)",
+            "3 (attempt 2, leftover)",
+            "4",
+            "5",
+            "6",
+        ]);
+    assert_eq!(actual, expected);
 }
 
-async fn a_refused_commit_changes_nothing<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
-    let stored = state(storage, program).await;
-    let lease = claim_one(storage, program, LONG).await.lease();
+async fn a_task_whose_renewed_lease_ends_is_a_leftover(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim(1);
 
-    let conflicting = Commit {
-        cause: Cause::Task(lease),
-        tasks: vec![task("2")],
-        ..commit(None, "1")
-    };
-    let conflict = storage.commit(program, conflicting.clone()).await.unwrap();
-    assert_eq!(conflict, Outcome::Conflict);
-    let named = Commit {
-        cause: Cause::Named(Uuid::nil()),
-        ..conflicting
-    };
-    let conflict = storage.commit(program, named.clone()).await.unwrap();
-    assert_eq!(conflict, Outcome::Conflict);
+    let actual = setup.execute(renew_for(FIRST, Duration::ZERO)).await;
 
-    assert_eq!(state(storage, program).await, stored);
-    assert_eq!(
-        storage.claim(program, 10, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
-    assert!(renew(storage, lease).await);
-    let base = stored.map(|s| s.version);
-    let retried = storage.commit(program, Commit { base, ..named });
-    assert_eq!(retried.await.unwrap(), Outcome::Applied);
+    let expected = Report::new(Reply::Done(true))
+        .state("0")
+        .claimable(["1 (attempt 2, leftover)"]);
+    assert_eq!(actual, expected);
 }
 
-async fn finishes_a_task<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
-    let lease = claim_one(storage, program, Duration::ZERO).await.lease();
+async fn a_leftover_that_is_retried_is_none_any_more(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim_and_crash(1).claim(1);
 
-    assert!(storage.finish(lease).await.unwrap());
-    assert!(!storage.finish(lease).await.unwrap());
-    assert_eq!(
-        storage.claim(program, 10, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
+    let actual = setup.execute(retry(SECOND, Duration::ZERO)).await;
+
+    let expected = Report::new(Reply::Done(true))
+        .state("0")
+        .claimable(["1 (attempt 3)"]);
+    assert_eq!(actual, expected);
 }
 
-async fn concurrent_commits_apply_one_at_a_time<S: Storage>(storage: &S, program: &ProgramId) {
-    // The first round creates the instance, the second updates it.
-    for _ in 0..2 {
-        let base = state(storage, program).await.map(|s| s.version);
-        let commits = (0..10).map(|n| {
-            let (storage, program) = (storage.clone(), program.clone());
-            tokio::spawn(async move {
-                let commit = commit(base, &n.to_string());
-                storage.commit(&program, commit).await.unwrap()
-            })
-        });
-        let mut applied = 0;
-        for commit in commits.collect::<Vec<_>>() {
-            match commit.await.unwrap() {
-                Outcome::Applied => applied += 1,
-                outcome => assert_eq!(outcome, Outcome::Conflict),
-            }
-        }
-        assert_eq!(applied, 1);
-    }
+async fn a_commit_completes_its_task(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim_and_crash(1);
+    let result = commit("1").completes(FIRST).queues([task("2")]);
+
+    let actual = setup.execute(result).await;
+
+    let expected = Report::new(Reply::Commit(Applied))
+        .state("1")
+        .claimable(["2"]);
+    assert_eq!(actual, expected);
 }
 
-async fn concurrent_claims_share_no_task<S: Storage>(storage: &S, program: &ProgramId) {
-    let tasks: Vec<_> = (0..50).map(|n| task(&n.to_string())).collect();
-    let mut expected: Vec<_> = tasks.iter().map(|task| task.id).collect();
-    queue(storage, program, tasks).await;
+async fn a_commit_completes_its_task_once(setup: Setup<impl Storage>) {
+    let result = commit("1").completes(FIRST).queues([task("2")]);
+    let setup = setup
+        .queue([task("1")])
+        .claim_and_crash(1)
+        .with(result.clone());
 
-    let claims = (0..10).map(|_| {
-        let (storage, program) = (storage.clone(), program.clone());
-        tokio::spawn(async move {
-            let mut ids = Vec::new();
-            loop {
-                let tasks = storage.claim(&program, 3, 3, LONG).await.unwrap();
-                assert!(tasks.len() <= 3);
-                if tasks.is_empty() {
-                    return ids;
-                }
-                ids.extend(tasks.into_iter().map(|task| task.id));
-            }
-        })
-    });
-    let mut claimed = Vec::new();
-    for claim in claims.collect::<Vec<_>>() {
-        claimed.extend(claim.await.unwrap());
-    }
-    claimed.sort();
-    expected.sort();
-    assert_eq!(claimed, expected);
+    let actual = setup.execute(result).await;
+
+    let expected = Report::new(Reply::Commit(Ignored))
+        .state("1")
+        .claimable(["2"]);
+    assert_eq!(actual, expected);
 }
 
-async fn an_event_of_a_running_command_needs_its_lease<S: Storage>(
-    storage: &S,
-    program: &ProgramId,
-) {
-    queue(storage, program, vec![task("1")]).await;
-    let first = claim_one(storage, program, Duration::ZERO).await.lease();
-    let running = async |lease, new_state: &str| {
-        let base = state(storage, program).await.map(|s| s.version);
-        let commit = Commit {
-            cause: Cause::Running(lease),
-            ..commit(base, new_state)
-        };
-        storage.commit(program, commit).await.unwrap()
-    };
-    assert_eq!(running(first, "1").await, Outcome::Applied);
+async fn a_refused_result_changes_nothing(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim(1);
+    let result = commit("1").completes(FIRST).queues([task("2")]);
 
-    let second = claim_one(storage, program, LONG).await.lease();
-    assert_eq!(running(first, "2").await, Outcome::Ignored);
-    assert_eq!(running(second, "3").await, Outcome::Applied);
-    assert!(renew(storage, second).await);
-    assert_eq!(state(storage, program).await.unwrap().state.as_str(), "3");
+    let actual = setup.execute(result.based_on(Base::Nothing)).await;
+
+    let expected = Report::new(Reply::Commit(Conflict)).state("0");
+    assert_eq!(actual, expected);
 }
 
-async fn resume<S: Storage>(storage: &S, program: &ProgramId, base: Option<i64>) -> Outcome {
-    let commit = Commit {
-        cause: Cause::Resume,
-        ..commit(base, "9")
-    };
-    storage.commit(program, commit).await.unwrap()
+async fn a_refused_result_keeps_the_lease(setup: Setup<impl Storage>) {
+    let result = commit("1").completes(FIRST);
+    let setup = setup
+        .queue([task("1")])
+        .claim(1)
+        .with(result.based_on(Base::Nothing));
+
+    let actual = setup.execute(renew(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
 }
 
-async fn stopping_ends_leases_and_holds_tasks<S: Storage>(storage: &S, program: &ProgramId) {
-    let instance = instance("org", "user", "1");
-    let delayed = NewTask {
-        delay: LONG,
-        ..task("2")
-    };
-    queue(storage, program, vec![task("1"), delayed]).await;
-    let running = claim_one(storage, program, LONG).await;
+async fn a_refused_event_changes_nothing(setup: Setup<impl Storage>) {
+    let setup = setup.with(commit("0"));
+    let event = commit("1").named().queues([task("1")]);
 
-    assert!(storage.stop(program, &instance).await.unwrap());
-    assert!(!storage.stop(program, &instance).await.unwrap());
-    let nothing = storage.claim(program, 10, 10, LONG).await.unwrap();
-    assert_eq!(nothing, Vec::new());
+    let actual = setup.execute(event.based_on(Base::Nothing)).await;
 
-    let stored = state(storage, program).await.unwrap();
-    let conflict = resume(storage, program, Some(stored.version + 100)).await;
-    assert_eq!(conflict, Outcome::Conflict);
-    let resumed = resume(storage, program, Some(stored.version)).await;
-    assert_eq!(resumed, Outcome::Applied);
-    assert_eq!(state(storage, program).await.unwrap().state.as_str(), "9");
-
-    // Still lost, although no one else has the task yet.
-    assert!(!renew(storage, running.lease()).await);
-    assert!(!storage.finish(running.lease()).await.unwrap());
-    let late = complete(storage, program, running.lease()).await;
-    assert_eq!(late, Outcome::Ignored);
-
-    // The delayed task keeps its delay.
-    let again = claim_one(storage, program, LONG).await;
-    let expected = ClaimedTask {
-        attempt: 2,
-        ..running
-    };
-    assert_eq!(again, expected);
+    let expected = Report::new(Reply::Commit(Conflict)).state("0");
+    assert_eq!(actual, expected);
 }
 
-async fn a_stop_refuses_commits_from_before_it<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
-    let lease = claim_one(storage, program, LONG).await.lease();
-    let running = state(storage, program).await.unwrap();
-    assert!(!running.is_stopped);
+async fn a_refused_event_does_not_use_up_its_id(setup: Setup<impl Storage>) {
+    let setup = setup
+        .with(commit("0"))
+        .with(commit("1").named().based_on(Base::Nothing));
 
-    let instance = instance("org", "user", "1");
-    assert!(storage.stop(program, &instance).await.unwrap());
-    let stopped = state(storage, program).await.unwrap();
-    assert!(stopped.is_stopped);
-    assert_eq!(stopped.state, running.state);
-    for cause in [
-        Cause::Unnamed,
-        Cause::Named(Uuid::nil()),
-        Cause::Task(lease),
-        Cause::Running(lease),
-    ] {
-        let commit = Commit {
-            cause,
-            tasks: vec![task("2")],
-            ..commit(Some(running.version), "1")
-        };
-        let outcome = storage.commit(program, commit).await.unwrap();
-        assert_ne!(outcome, Outcome::Applied, "{cause:?}");
-    }
-    assert_eq!(state(storage, program).await.unwrap(), stopped);
+    let actual = setup.execute(commit("1").named()).await;
 
-    let resumed = resume(storage, program, Some(stopped.version)).await;
-    assert_eq!(resumed, Outcome::Applied);
-    assert!(!state(storage, program).await.unwrap().is_stopped);
-    let released = claim_one(storage, program, LONG).await;
-    assert_eq!(released.command.as_str(), "1");
+    let expected = Report::new(Reply::Commit(Applied)).state("1");
+    assert_eq!(actual, expected);
 }
 
-async fn stops_only_one_instance<S: Storage>(storage: &S, program: &ProgramId) {
-    let keys = [
-        ("org", "user", "1"),
-        ("org", "user", "2"),
-        ("org", "other", "1"),
-        ("other", "user", "1"),
-    ];
-    let instances = keys.map(|(org, user, id)| instance(org, user, id));
-    for instance in &instances {
-        let commit = Commit {
-            instance: instance.clone(),
-            tasks: vec![task("1")],
-            ..commit(None, "0")
-        };
-        storage.commit(program, commit).await.unwrap();
-    }
-    let other_program = self::program();
-    assert!(!storage.stop(&other_program, &instances[0]).await.unwrap());
+async fn finishes_a_task(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim_and_crash(1);
+
+    let actual = setup.execute(finish(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn finishes_a_task_once(setup: Setup<impl Storage>) {
+    let setup = setup
+        .queue([task("1")])
+        .claim_and_crash(1)
+        .with(finish(FIRST));
+
+    let actual = setup.execute(finish(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(false)).state("0");
+    assert_eq!(actual, expected);
+}
+
+async fn only_one_of_many_concurrent_commits_creates_an_instance(setup: Setup<impl Storage>) {
+    let commits = vec![commit("1"); 10];
+
+    let actual = setup.execute_at_once(commits).await;
+
+    let expected = [vec![Applied], vec![Conflict; 9]].concat();
+    assert_eq!(actual, expected);
+}
+
+async fn only_one_of_many_concurrent_commits_changes_an_instance(setup: Setup<impl Storage>) {
+    let setup = setup.with(commit("0"));
+    let commits = vec![commit("1"); 10];
+
+    let actual = setup.execute_at_once(commits).await;
+
+    let expected = [vec![Applied], vec![Conflict; 9]].concat();
+    assert_eq!(actual, expected);
+}
+
+async fn concurrent_claims_share_no_task(setup: Setup<impl Storage>) {
+    let commands: Vec<_> = (10..60).map(|n| n.to_string()).collect();
+    let setup = setup.queue(commands.iter().map(|command| task(command)));
+
+    let actual = setup.claim_everything_with(10).await;
+
+    let expected = commands;
+    assert_eq!(actual, expected);
+}
+
+async fn an_event_of_a_running_command_keeps_its_lease(setup: Setup<impl Storage>) {
+    let setup = setup
+        .queue([task("1")])
+        .claim(1)
+        .with(commit("1").while_running(FIRST));
+
+    let actual = setup.execute(renew(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("1");
+    assert_eq!(actual, expected);
+}
+
+async fn an_event_counts_until_another_worker_has_the_task(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim_and_crash(1);
+
+    let actual = setup.execute(commit("1").while_running(FIRST)).await;
+
+    let expected = Report::new(Reply::Commit(Applied))
+        .state("1")
+        .claimable(["1 (attempt 2, leftover)"]);
+    assert_eq!(actual, expected);
+}
+
+async fn an_event_without_a_lease_is_ignored(setup: Setup<impl Storage>) {
+    let setup = lose_the_first_lease(setup);
+
+    let actual = setup.execute(commit("1").while_running(FIRST)).await;
+
+    let expected = Report::new(Reply::Commit(Ignored)).state("0");
+    assert_eq!(actual, expected);
+}
+
+/// The first task is running, and the second one is delayed.
+fn run_one_of_two_tasks<S: Storage>(setup: Setup<S>) -> Setup<S> {
+    setup.queue([task("1"), task("2").after(LONG)]).claim(1)
+}
+
+async fn a_stop_holds_all_tasks(setup: Setup<impl Storage>) {
+    let setup = run_one_of_two_tasks(setup).with(commit("1").queues([task("3")]));
+
+    let actual = setup.execute(stop()).await;
+
+    let expected = Report::new(Reply::Done(true)).state("1").stopped();
+    assert_eq!(actual, expected);
+}
+
+async fn a_second_stop_changes_nothing(setup: Setup<impl Storage>) {
+    let setup = run_one_of_two_tasks(setup).with(stop());
+
+    let actual = setup.execute(stop()).await;
+
+    let expected = Report::new(Reply::Done(false)).state("0").stopped();
+    assert_eq!(actual, expected);
+}
+
+async fn a_resume_on_another_version_is_refused(setup: Setup<impl Storage>) {
+    let setup = run_one_of_two_tasks(setup).with(stop());
+
+    let actual = setup.execute(resume("1").based_on(Base::Unknown)).await;
+
+    let expected = Report::new(Reply::Commit(Conflict)).state("0").stopped();
+    assert_eq!(actual, expected);
+}
+
+/// The running task starts again, and the delayed one keeps its delay.
+async fn a_resume_releases_the_tasks(setup: Setup<impl Storage>) {
+    let setup = run_one_of_two_tasks(setup).with(stop());
+
+    let actual = setup.execute(resume("1")).await;
+
+    let expected = Report::new(Reply::Commit(Applied))
+        .state("1")
+        .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+/// A lease from before the stop is lost, although no one else has the task yet.
+fn stop_and_resume<S: Storage>(setup: Setup<S>) -> Setup<S> {
+    run_one_of_two_tasks(setup).with(stop()).with(resume("1"))
+}
+
+async fn a_lease_from_before_a_stop_cannot_be_renewed(setup: Setup<impl Storage>) {
+    let setup = stop_and_resume(setup);
+
+    let actual = setup.execute(renew(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(false))
+        .state("1")
+        .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+async fn a_lease_from_before_a_stop_cannot_finish_the_task(setup: Setup<impl Storage>) {
+    let setup = stop_and_resume(setup);
+
+    let actual = setup.execute(finish(FIRST)).await;
+
+    let expected = Report::new(Reply::Done(false))
+        .state("1")
+        .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+async fn a_lease_from_before_a_stop_cannot_commit_a_result(setup: Setup<impl Storage>) {
+    let setup = stop_and_resume(setup);
+
+    let actual = setup.execute(commit("2").completes(FIRST)).await;
+
+    let expected = Report::new(Reply::Commit(Ignored))
+        .state("1")
+        .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+/// Each of these can be a conflict or ignored, so only the effect counts.
+async fn a_stop_refuses_commits_from_before_it(setup: Setup<impl Storage>) {
+    let late = commit("1").queues([task("2")]).based_on(Base::Previous);
+    let setup = setup
+        .queue([task("1")])
+        .claim(1)
+        .with(stop())
+        .with(late.clone())
+        .with(late.clone().named())
+        .with(late.clone().completes(FIRST))
+        .with(late.while_running(FIRST));
+
+    let actual = setup.execute(look()).await;
+
+    let expected = Report::new(Reply::Nothing).state("0").stopped();
+    assert_eq!(actual, expected);
+}
+
+async fn commits_from_before_a_stop_leave_no_tasks(setup: Setup<impl Storage>) {
+    let late = commit("1").queues([task("2")]).based_on(Base::Previous);
+    let setup = setup
+        .queue([task("1")])
+        .claim(1)
+        .with(stop())
+        .with(late.clone())
+        .with(late.clone().named())
+        .with(late.clone().completes(FIRST))
+        .with(late.while_running(FIRST));
+
+    let actual = setup.execute(resume("3")).await;
+
+    let expected = Report::new(Reply::Commit(Applied))
+        .state("3")
+        .claimable(["1 (attempt 2)"]);
+    assert_eq!(actual, expected);
+}
+
+async fn stops_only_one_instance(setup: Setup<impl Storage>) {
+    let setup = one_task_for_each_owner(setup);
+
+    let actual = setup.execute(stop()).await;
+
+    let expected = Report::new(Reply::Done(true))
+        .state("0")
+        .stopped()
+        .claimable([
+            "2 (of org/user/2)",
+            "3 (of org/user2/1)",
+            "4 (of org2/user/1)",
+        ]);
+    assert_eq!(actual, expected);
+}
+
+async fn an_unknown_instance_cannot_be_stopped(setup: Setup<impl Storage>) {
+    let setup = one_task_for_each_owner(setup);
     let unknown = instance("org", "user", "3");
-    assert!(!storage.stop(program, &unknown).await.unwrap());
 
-    assert!(storage.stop(program, &instances[0]).await.unwrap());
-    let claimed = storage.claim(program, 10, 10, LONG).await.unwrap();
-    let claimed: Vec<_> = claimed.into_iter().map(|task| task.instance).collect();
-    assert_eq!(claimed, &instances[1..]);
+    let actual = setup.execute(stop_of(unknown)).await;
+
+    let expected = Report::new(Reply::Done(false)).claimable([
+        "1",
+        "2 (of org/user/2)",
+        "3 (of org/user2/1)",
+        "4 (of org2/user/1)",
+    ]);
+    assert_eq!(actual, expected);
 }
 
-/// Stops the instance while several workers complete its tasks, each of which queues the
-/// next one.
-async fn a_stop_wins_against_concurrent_work<S: Storage>(storage: &S, program: &ProgramId) {
-    let tasks = (0..8).map(|n| task(&n.to_string())).collect();
-    queue(storage, program, tasks).await;
-    let instance = instance("org", "user", "1");
+async fn an_instance_of_another_program_cannot_be_stopped(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).switch_program();
 
-    for _ in 0..5 {
-        let workers = (0..4).map(|_| {
-            let (storage, program) = (storage.clone(), program.clone());
-            tokio::spawn(async move {
-                loop {
-                    let tasks = storage.claim(&program, 2, 2, LONG).await.unwrap();
-                    for task in tasks {
-                        loop {
-                            // As the engine does, before each commit.
-                            let snapshot = state(&storage, &program).await.unwrap();
-                            if snapshot.is_stopped {
-                                return;
-                            }
-                            let commit = Commit {
-                                cause: Cause::Task(task.lease()),
-                                tasks: vec![self::task("4")],
-                                ..commit(Some(snapshot.version), "1")
-                            };
-                            match storage.commit(&program, commit).await.unwrap() {
-                                Outcome::Applied => break,
-                                Outcome::Conflict | Outcome::Ignored => {}
-                            }
-                        }
-                    }
-                    if state(&storage, &program).await.unwrap().is_stopped {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-        });
-        let workers: Vec<_> = workers.collect();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(storage.stop(program, &instance).await.unwrap());
-        let stopped = state(storage, program).await;
+    let actual = setup.execute(stop()).await;
 
-        let left = storage.claim(program, 10, 10, LONG).await.unwrap();
-        assert_eq!(left, Vec::new());
-        for worker in workers {
-            worker.await.unwrap();
-        }
-        assert_eq!(state(storage, program).await, stopped);
-        let base = stopped.map(|s| s.version);
-        assert_eq!(resume(storage, program, base).await, Outcome::Applied);
-
-        // Nothing is lost: each completed task has led to the next.
-        let tasks = storage.claim(program, 10, 10, LONG).await.unwrap();
-        assert_eq!(tasks.len(), 8);
-        for task in tasks {
-            let release = storage.reschedule(task.lease(), Duration::ZERO, AttemptUse::Unused);
-            assert!(release.await.unwrap());
-        }
-    }
+    let expected = Report::new(Reply::Done(false));
+    assert_eq!(actual, expected);
 }
 
-async fn takes_the_longest_delay<S: Storage>(storage: &S, program: &ProgramId) {
-    let never = NewTask {
-        delay: Duration::MAX,
-        ..task("1")
+async fn a_stop_wins_against_concurrent_work(setup: Setup<impl Storage>) {
+    let setup = setup.queue(vec![task("1"); 8]);
+
+    let actual = setup.stop_busy_workers(5).await;
+
+    // Nothing is lost: each completed task has led to the next.
+    let stop = BusyStop {
+        claimable_while_stopped: 0,
+        changed_after_stop: false,
+        claimable_after_resume: 8,
     };
-    queue(storage, program, vec![never, task("2")]).await;
-
-    let claimed = claim_one(storage, program, LONG).await;
-    assert_eq!(claimed.command.as_str(), "2");
-    let retried = storage.reschedule(claimed.lease(), Duration::MAX, AttemptUse::Counts);
-    assert!(retried.await.unwrap());
-    let due = storage.claim(program, 10, 10, LONG).await.unwrap();
-    assert_eq!(due, Vec::new());
-}
-
-async fn takes_the_longest_lease<S: Storage>(storage: &S, program: &ProgramId) {
-    queue(storage, program, vec![task("1")]).await;
-    let claimed = claim_one(storage, program, Duration::MAX).await;
-    let due = storage.claim(program, 10, 10, LONG).await.unwrap();
-    assert_eq!(due, Vec::new());
-
-    let renewed = storage.reschedule(claimed.lease(), Duration::MAX, AttemptUse::Continues);
-    assert!(renewed.await.unwrap());
-    let due = storage.claim(program, 10, 10, LONG).await.unwrap();
-    assert_eq!(due, Vec::new());
-    assert!(storage.finish(claimed.lease()).await.unwrap());
+    let expected = vec![stop; 5];
+    assert_eq!(actual, expected);
 }

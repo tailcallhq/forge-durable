@@ -1,13 +1,12 @@
 //! A program that repeats a command every second, on every storage and in real time. The
 //! one in Postgres uses `TEST_DATABASE_URL`, which the tests write to.
 
-use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use durable::{
-    Cmd, Context, Engine, Failure, Handler, Instance, InstanceId, Memory, OrgId, Owner, Program,
-    ProgramId, Schedule, Storage, Task, UserId, Worker, WorkerOptions,
+    ClaimedTask, Cmd, Context, Engine, Failure, Handler, Instance, InstanceId, Memory, OrgId,
+    Owner, Program, ProgramId, Schedule, Storage, Task, UserId, Worker, WorkerOptions,
 };
 use durable_json::JsonFile;
 use durable_postgres::{Limits, Postgres};
@@ -17,6 +16,8 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 const OPTIONS: WorkerOptions = WorkerOptions::builder()
+    // Short, as a dropped worker can leave the command of another user behind.
+    .lease(Duration::from_secs(2))
     .poll_interval(Duration::from_millis(5))
     .build();
 
@@ -123,29 +124,106 @@ fn instance(user: &str) -> Instance {
     }
 }
 
-/// Lets a worker run until the user has this many runs, and then drops it.
-async fn work<S: Storage>(engine: &Engine<Clockwork, S>, user: &str, runs: usize) -> Runs {
-    let worker = Worker::new(engine.clone(), Clock(engine.storage().clone()), OPTIONS);
-    let done = async {
-        loop {
-            let state = engine.state(&instance(user)).await.unwrap().unwrap();
-            if state.at.len() >= runs {
-                return state;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    };
-    let state = tokio::select! {
-        () = worker.run(std::future::pending()) => unreachable!("it never shuts down"),
-        state = timeout(Duration::from_secs(20), done) => state,
-    };
-    state.expect("the runs come in time")
+#[derive(Clone, Copy)]
+enum Step {
+    Schedule(&'static str, usize),
+    Work(&'static str, usize),
+    Stop(&'static str),
+    Resume(&'static str),
 }
 
-async fn schedule<S: Storage>(engine: &Engine<Clockwork, S>, user: &str, max: usize) {
-    let schedule = every_second();
-    let event = Event::Scheduled { schedule, max };
-    engine.send(&instance(user), event).await.unwrap();
+/// What happens to the schedules of some users, in order.
+struct Setup<S> {
+    engine: Engine<Clockwork, S>,
+    steps: Vec<Step>,
+}
+
+impl<S: Storage> Setup<S> {
+    fn new(storage: S) -> Self {
+        let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
+        Self {
+            engine: Engine::new(Clockwork { id }, storage),
+            steps: Vec::new(),
+        }
+    }
+
+    fn step(mut self, step: Step) -> Self {
+        self.steps.push(step);
+        self
+    }
+
+    /// Runs the command of the user every second, this many times.
+    fn schedule(self, user: &'static str, max: usize) -> Self {
+        self.step(Step::Schedule(user, max))
+    }
+
+    /// Lets a worker run until the user has this many runs, and then drops it.
+    fn work_until(self, user: &'static str, runs: usize) -> Self {
+        self.step(Step::Work(user, runs))
+    }
+
+    fn stop(self, user: &'static str) -> Self {
+        self.step(Step::Stop(user))
+    }
+
+    fn resume(self, user: &'static str) -> Self {
+        self.step(Step::Resume(user))
+    }
+
+    /// Plays all steps, and returns the state of this user after each of them.
+    async fn execute(&self, user: &str) -> Vec<Runs> {
+        let mut states = Vec::new();
+        for &step in &self.steps {
+            self.play(step).await;
+            let state = self.engine.state(&instance(user)).await.unwrap();
+            states.push(state.unwrap_or_default());
+        }
+        states
+    }
+
+    async fn play(&self, step: Step) {
+        let engine = &self.engine;
+        match step {
+            Step::Schedule(user, max) => {
+                let schedule = every_second();
+                let event = Event::Scheduled { schedule, max };
+                engine.send(&instance(user), event).await.unwrap();
+            }
+            Step::Work(user, runs) => self.work(&instance(user), runs).await,
+            Step::Stop(user) => assert!(engine.stop(&instance(user)).await.unwrap()),
+            Step::Resume(user) => assert!(engine.resume(&instance(user)).await.unwrap()),
+        }
+    }
+
+    async fn work(&self, instance: &Instance, runs: usize) {
+        let clock = Clock(self.engine.storage().clone());
+        let worker = Worker::new(self.engine.clone(), clock, OPTIONS);
+        let done = async {
+            loop {
+                let state = self.engine.state(instance).await.unwrap().unwrap();
+                if state.at.len() >= runs {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let done = tokio::select! {
+            () = worker.run(std::future::pending()) => unreachable!("it never shuts down"),
+            done = timeout(Duration::from_secs(20), done) => done,
+        };
+        done.expect("the runs come in time");
+    }
+
+    /// The tasks that are due a little more than a second after all steps.
+    async fn left_over(&self) -> Vec<ClaimedTask> {
+        for &step in &self.steps {
+            self.play(step).await;
+        }
+        sleep(Duration::from_millis(1_100)).await;
+        let program = self.engine.program().id();
+        let left = self.engine.storage().claim(&program, 10, 10, OPTIONS.lease);
+        left.await.unwrap()
+    }
 }
 
 macro_rules! every_storage {
@@ -153,7 +231,7 @@ macro_rules! every_storage {
         mod memory {
             $(#[tokio::test]
             async fn $test() {
-                super::$test(super::engine(super::Memory::default())).await;
+                super::$test(super::Setup::new(super::Memory::default())).await;
             })*
         }
 
@@ -163,7 +241,8 @@ macro_rules! every_storage {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("store.json");
                 let lock_retry = std::time::Duration::from_millis(2);
-                super::$test(super::engine(super::JsonFile::new(path, lock_retry))).await;
+                let storage = super::JsonFile::new(path, lock_retry);
+                super::$test(super::Setup::new(storage)).await;
             })*
         }
 
@@ -174,67 +253,97 @@ macro_rules! every_storage {
                     .expect("TEST_DATABASE_URL must name a Postgres database for tests");
                 let postgres = super::Postgres::new(&url, super::LIMITS).unwrap();
                 postgres.migrate().await.unwrap();
-                super::$test(super::engine(postgres)).await;
+                super::$test(super::Setup::new(postgres)).await;
             })*
         }
     };
 }
 
 every_storage! {
-    runs_once_for_each_time_and_stops_at_its_limit
+    runs_once_for_each_time
+    stops_at_its_limit
     goes_on_with_another_worker
     keeps_the_schedules_of_users_apart
     does_not_run_while_stopped
+    goes_on_after_a_resume
 }
 
-fn engine<S: Storage>(storage: S) -> Engine<Clockwork, S> {
-    let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
-    Engine::new(Clockwork { id }, storage)
+/// Each run is in a second of its own, and none is in the current one.
+async fn runs_once_for_each_time(setup: Setup<impl Storage>) {
+    let started_at = milliseconds(setup.engine.storage().now());
+    let setup = setup.schedule("ada", 3).work_until("ada", 3);
+
+    let runs = setup.execute("ada").await.pop().unwrap();
+    let times = [started_at].into_iter().chain(runs.at);
+    let actual: Vec<_> = times.map(|time| time / 1_000).collect();
+
+    assert!(actual.is_sorted_by(|a, b| a < b), "{actual:?}");
 }
 
-async fn runs_once_for_each_time_and_stops_at_its_limit<S: Storage>(engine: Engine<Clockwork, S>) {
-    let started_at = milliseconds(engine.storage().now());
-    schedule(&engine, "ada", 3).await;
-    let runs = work(&engine, "ada", 3).await;
+async fn stops_at_its_limit(setup: Setup<impl Storage>) {
+    let setup = setup.schedule("ada", 1).work_until("ada", 1);
 
-    let seconds: HashSet<_> = runs.at.iter().map(|at| at / 1000).collect();
-    assert_eq!(seconds.len(), 3, "{runs:?}");
-    // The first time is the next full second, not the current one.
-    assert!(runs.at[0] / 1000 > started_at / 1000, "{runs:?}");
+    let actual = setup.left_over().await;
 
-    let program = engine.program().id();
-    sleep(Duration::from_millis(1_100)).await;
-    let left = engine.storage().claim(&program, 1, 1, OPTIONS.lease);
-    assert_eq!(left.await.unwrap(), []);
+    let expected = [];
+    assert_eq!(actual, expected);
 }
 
-async fn goes_on_with_another_worker<S: Storage>(engine: Engine<Clockwork, S>) {
-    schedule(&engine, "ada", 2).await;
-    let first = work(&engine, "ada", 1).await;
-    let second = work(&engine, "ada", 2).await;
-    assert_eq!(second.at.len(), 2);
-    assert_eq!(second.at[0], first.at[0]);
+async fn goes_on_with_another_worker(setup: Setup<impl Storage>) {
+    let setup = setup
+        .schedule("ada", 2)
+        .work_until("ada", 1)
+        .work_until("ada", 2);
+
+    let states = setup.execute("ada").await;
+    let (first, runs) = (&states[1], &states[2]);
+    let actual = (runs.at.len(), runs.at[0]);
+
+    let expected = (2, first.at[0]);
+    assert_eq!(actual, expected);
 }
 
-async fn keeps_the_schedules_of_users_apart<S: Storage>(engine: Engine<Clockwork, S>) {
-    schedule(&engine, "ada", 2).await;
-    schedule(&engine, "bob", 1).await;
-    assert_eq!(work(&engine, "ada", 2).await.at.len(), 2);
-    assert_eq!(work(&engine, "bob", 1).await.at.len(), 1);
+async fn keeps_the_schedules_of_users_apart(setup: Setup<impl Storage>) {
+    let setup = setup
+        .schedule("ada", 2)
+        .schedule("bob", 1)
+        .work_until("ada", 2)
+        .work_until("bob", 1);
+
+    let runs = setup.execute("bob").await.pop().unwrap();
+    let actual = (runs.max, runs.at.len());
+
+    let expected = (1, 1);
+    assert_eq!(actual, expected);
 }
 
-async fn does_not_run_while_stopped<S: Storage>(engine: Engine<Clockwork, S>) {
-    schedule(&engine, "ada", 3).await;
-    work(&engine, "ada", 1).await;
-    assert!(engine.stop(&instance("ada")).await.unwrap());
-    let stopped = engine.state(&instance("ada")).await.unwrap();
+/// The schedule of Bob takes long enough for more runs of Ada's.
+async fn does_not_run_while_stopped(setup: Setup<impl Storage>) {
+    let setup = setup
+        .schedule("ada", 3)
+        .work_until("ada", 1)
+        .stop("ada")
+        .schedule("bob", 3)
+        .work_until("bob", 3);
 
-    // Bob's schedule takes long enough for more runs of Ada's.
-    schedule(&engine, "bob", 3).await;
-    work(&engine, "bob", 3).await;
-    assert_eq!(engine.state(&instance("ada")).await.unwrap(), stopped);
+    let states = setup.execute("ada").await;
+    let actual = states.last();
 
-    assert!(engine.resume(&instance("ada")).await.unwrap());
-    let runs = work(&engine, "ada", 3).await;
-    assert_eq!((runs.at.len(), runs.resumed), (3, 1));
+    let expected = states.get(2);
+    assert_eq!(actual, expected);
+}
+
+async fn goes_on_after_a_resume(setup: Setup<impl Storage>) {
+    let setup = setup
+        .schedule("ada", 3)
+        .work_until("ada", 1)
+        .stop("ada")
+        .resume("ada")
+        .work_until("ada", 3);
+
+    let runs = setup.execute("ada").await.pop().unwrap();
+    let actual = (runs.at.len(), runs.resumed);
+
+    let expected = (3, 1);
+    assert_eq!(actual, expected);
 }

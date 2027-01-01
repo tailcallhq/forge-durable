@@ -86,126 +86,173 @@ impl From<Schedule> for Stored {
 mod tests {
     use std::time::Duration;
 
+    use chrono::{SecondsFormat, Utc};
     use pretty_assertions::assert_eq;
 
     use super::*;
 
-    fn time(text: &str) -> SystemTime {
-        DateTime::parse_from_rfc3339(text).unwrap().into()
+    /// The time after this one, both in UTC.
+    fn next(cron: &str, time_zone: &str, after: &str) -> String {
+        let schedule = Schedule::cron(cron, time_zone).unwrap();
+        let after = DateTime::parse_from_rfc3339(after).unwrap();
+        let next = DateTime::<Utc>::from(schedule.next(after.into()).unwrap());
+        next.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+    }
+
+    fn rejection(cron: &str, time_zone: &str) -> String {
+        Schedule::cron(cron, time_zone).unwrap_err().to_string()
     }
 
     #[test]
-    fn finds_the_next_time_in_its_time_zone() {
-        for (cron, time_zone, after, next) in [
-            // Exactly at one of its times, the next one is the one after that.
-            (
-                "0 9 * * *",
-                "UTC",
-                "2026-01-01T09:00:00Z",
-                "2026-01-02T09:00:00Z",
-            ),
-            (
-                "0 9 * * *",
-                "UTC",
-                "2026-01-01T08:59:59.999Z",
-                "2026-01-01T09:00:00Z",
-            ),
-            (
-                "*/10 * * * * *",
-                "UTC",
-                "2026-01-01T00:00:03.5Z",
-                "2026-01-01T00:00:10Z",
-            ),
-            (
-                "@daily",
-                "Asia/Kolkata",
-                "2026-01-01T00:00:00Z",
-                "2026-01-01T18:30:00Z",
-            ),
-            // From Friday to Monday.
-            (
-                "0 9 * * MON-FRI",
-                "UTC",
-                "2026-01-02T09:00:00Z",
-                "2026-01-05T09:00:00Z",
-            ),
-            // Nine o'clock in winter, and in summer.
-            (
-                "0 9 * * *",
-                "Europe/Berlin",
-                "2026-01-01T00:00:00Z",
-                "2026-01-01T08:00:00Z",
-            ),
-            (
-                "0 9 * * *",
-                "Europe/Berlin",
-                "2026-07-01T00:00:00Z",
-                "2026-07-01T07:00:00Z",
-            ),
-            // The clocks go from 2:00 to 3:00, and later from 3:00 back to 2:00.
-            (
-                "30 2 * * *",
-                "Europe/Berlin",
-                "2026-03-29T00:00:00Z",
-                "2026-03-29T01:00:00Z",
-            ),
-            (
-                "30 2 * * *",
-                "Europe/Berlin",
-                "2026-10-25T00:00:00Z",
-                "2026-10-25T00:30:00Z",
-            ),
-            (
-                "30 2 * * *",
-                "Europe/Berlin",
-                "2026-10-25T00:30:00Z",
-                "2026-10-26T01:30:00Z",
-            ),
-        ] {
-            let schedule = Schedule::cron(cron, time_zone).unwrap();
-            let found = schedule.next(time(after));
-            assert_eq!(
-                found,
-                Some(time(next)),
-                "{cron} in {time_zone} after {after}"
-            );
-        }
+    fn at_one_of_its_times_the_next_one_is_later() {
+        let actual = next("0 9 * * *", "UTC", "2026-01-01T09:00:00Z");
+
+        let expected = "2026-01-02T09:00:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_time_can_be_less_than_a_second_away() {
+        let actual = next("0 9 * * *", "UTC", "2026-01-01T08:59:59.999Z");
+
+        let expected = "2026-01-01T09:00:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_have_a_field_for_seconds() {
+        let actual = next("*/10 * * * * *", "UTC", "2026-01-01T00:00:03.5Z");
+
+        let expected = "2026-01-01T00:00:10Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_day_starts_at_midnight_in_the_time_zone() {
+        let actual = next("@daily", "Asia/Kolkata", "2026-01-01T00:00:00Z");
+
+        let expected = "2026-01-01T18:30:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn weekdays_go_from_friday_to_monday() {
+        let actual = next("0 9 * * MON-FRI", "UTC", "2026-01-02T09:00:00Z");
+
+        let expected = "2026-01-05T09:00:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn follows_the_time_zone_in_winter() {
+        let actual = next("0 9 * * *", "Europe/Berlin", "2026-01-01T00:00:00Z");
+
+        let expected = "2026-01-01T08:00:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn follows_the_time_zone_in_summer() {
+        let actual = next("0 9 * * *", "Europe/Berlin", "2026-07-01T00:00:00Z");
+
+        let expected = "2026-07-01T07:00:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_time_that_the_clocks_skip_comes_right_after_the_gap() {
+        let actual = next("30 2 * * *", "Europe/Berlin", "2026-03-29T00:00:00Z");
+
+        let expected = "2026-03-29T01:00:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_time_that_the_clocks_repeat_comes_the_first_time() {
+        let actual = next("30 2 * * *", "Europe/Berlin", "2026-10-25T00:00:00Z");
+
+        let expected = "2026-10-25T00:30:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_time_that_the_clocks_repeat_comes_only_once() {
+        let actual = next("30 2 * * *", "Europe/Berlin", "2026-10-25T00:30:00Z");
+
+        let expected = "2026-10-26T01:30:00Z";
+        assert_eq!(actual, expected);
     }
 
     #[test]
     fn has_no_next_time_that_is_too_far_away() {
-        let schedule = Schedule::cron("* * * * *", "UTC").unwrap();
-        for seconds in [100_000_000_000, i64::MAX as u64] {
-            let after = UNIX_EPOCH + Duration::from_secs(seconds);
-            assert_eq!(schedule.next(after), None);
-        }
+        let setup = Schedule::cron("* * * * *", "UTC").unwrap();
+        let far_away = [100_000_000_000, i64::MAX as u64]
+            .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+
+        let actual = far_away.map(|time| setup.next(time));
+
+        let expected = [None, None];
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn rejects_what_is_not_a_schedule() {
-        for (cron, time_zone, reason) in [
-            ("", "UTC", r#""": "#),
-            ("0 9 * *", "UTC", r#""0 9 * *": "#),
-            ("61 * * * *", "UTC", r#""61 * * * *": "#),
-            ("0 0 9 * * * 2030", "UTC", r#""0 0 9 * * * 2030": "#),
-            // The 30th of February.
-            ("0 0 30 2 *", "UTC", r#""0 0 30 2 *" never matches"#),
-            ("0 9 * * *", "Mars", r#"unknown time zone "Mars""#),
-        ] {
-            let error = Schedule::cron(cron, time_zone).unwrap_err();
-            assert!(error.reason.starts_with(reason), "{error}");
-        }
+    fn rejects_what_is_not_a_cron_expression() {
+        let crons = ["", "0 9 * *", "61 * * * *", "0 0 9 * * * 2030"];
+
+        // The parser words the rest of the message.
+        let actual = crons.map(|cron| {
+            let start = format!("invalid schedule: {cron:?}: ");
+            rejection(cron, "UTC").starts_with(&start)
+        });
+
+        let expected = [true; 4];
+        assert_eq!(actual, expected);
     }
+
+    #[test]
+    fn rejects_a_date_that_never_comes() {
+        // The 30th of February.
+        let actual = rejection("0 0 30 2 *", "UTC");
+
+        let expected = r#"invalid schedule: "0 0 30 2 *" never matches"#;
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn rejects_an_unknown_time_zone() {
+        let actual = rejection("0 9 * * *", "Mars");
+
+        let expected = r#"invalid schedule: unknown time zone "Mars""#;
+        assert_eq!(actual, expected);
+    }
+
+    const STORED: &str = r#"{"cron":"0 9 * * mon-fri","time_zone":"Europe/Berlin"}"#;
 
     #[test]
     fn is_stored_as_it_was_written() {
-        let schedule = Schedule::cron("0 9 * * mon-fri", "Europe/Berlin").unwrap();
-        let json = serde_json::to_string(&schedule).unwrap();
-        let expected = r#"{"cron":"0 9 * * mon-fri","time_zone":"Europe/Berlin"}"#;
-        assert_eq!(json, expected);
-        assert_eq!(serde_json::from_str::<Schedule>(&json).unwrap(), schedule);
+        let setup = Schedule::cron("0 9 * * mon-fri", "Europe/Berlin").unwrap();
 
-        let never = json.replace("0 9 * * mon-fri", "0 0 30 2 *");
-        assert!(serde_json::from_str::<Schedule>(&never).is_err());
+        let actual = serde_json::to_string(&setup).unwrap();
+
+        let expected = STORED;
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn reads_what_was_stored() {
+        let actual: Schedule = serde_json::from_str(STORED).unwrap();
+
+        let expected = Schedule::cron("0 9 * * mon-fri", "Europe/Berlin").unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn does_not_read_an_invalid_schedule() {
+        let setup = STORED.replace("0 9 * * mon-fri", "0 0 30 2 *");
+
+        let actual = serde_json::from_str::<Schedule>(&setup).map_err(|e| e.to_string());
+
+        let expected = Err(r#"invalid schedule: "0 0 30 2 *" never matches"#.into());
+        assert_eq!(actual, expected);
     }
 }

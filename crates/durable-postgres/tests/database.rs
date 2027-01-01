@@ -8,289 +8,390 @@ use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use durable::{
-    AttemptUse, Cause, Commit, Instance, InstanceId, NewTask, OrgId, Outcome, Owner, ProgramId,
-    Storage, UserId,
+    AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, NewTask, OrgId, Outcome, Owner,
+    ProgramId, Storage, UserId,
 };
 use durable_postgres::{Error, Limits, Postgres};
 use pretty_assertions::assert_eq;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-const LIMITS: Limits = Limits {
-    operation_timeout: Duration::from_secs(5),
-    connection_timeout: Duration::from_secs(5),
-    max_connections: 1,
-};
+const MINUTE: Duration = Duration::from_secs(60);
 
-fn program() -> ProgramId {
-    ProgramId::new("test-database".into()).unwrap()
-}
+/// Nothing listens on this port, which is reserved.
+const UNREACHABLE: &str = "postgres://app:hunter2@127.0.0.1:1/app";
 
 fn url() -> String {
     std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md")
 }
 
-async fn claim(postgres: &Postgres) -> Result<(), Error> {
-    let claimed = postgres.claim(&program(), 1, 1, Duration::ZERO).await?;
-    assert_eq!(claimed, Vec::new());
-    Ok(())
+/// A storage with one connection, and one instance that is not stored yet.
+#[derive(Clone)]
+struct Setup {
+    url: String,
+    limits: Limits,
 }
 
-#[derive(Debug, PartialEq, QueryableByName)]
+impl Setup {
+    fn new() -> Self {
+        let limits = Limits {
+            operation_timeout: Duration::from_secs(5),
+            connection_timeout: Duration::from_secs(5),
+            max_connections: 1,
+        };
+        Self { url: url(), limits }
+    }
+
+    fn url(mut self, url: &str) -> Self {
+        self.url = url.into();
+        self
+    }
+
+    fn operation_timeout(mut self, timeout: Duration) -> Self {
+        self.limits.operation_timeout = timeout;
+        self
+    }
+
+    fn max_connections(mut self, max: usize) -> Self {
+        self.limits.max_connections = max;
+        self
+    }
+
+    fn connect(self) -> Database {
+        let id = Uuid::new_v4().to_string();
+        Database {
+            postgres: Postgres::new(&self.url, self.limits).unwrap(),
+            program: ProgramId::new(format!("test-{id}")).unwrap(),
+            id,
+            setup: self,
+        }
+    }
+
+    async fn migrate(self) -> Database {
+        let database = self.connect();
+        database.postgres.migrate().await.unwrap();
+        database
+    }
+}
+
+struct Database {
+    postgres: Postgres,
+    /// Differs between tests, which share a database.
+    program: ProgramId,
+    /// Of the instance.
+    id: String,
+    setup: Setup,
+}
+
+impl Database {
+    /// The same program and instance, with connections of their own.
+    fn another_process(&self) -> Self {
+        Self {
+            program: self.program.clone(),
+            id: self.id.clone(),
+            ..self.setup.clone().connect()
+        }
+    }
+
+    fn instance(&self) -> Instance {
+        Instance {
+            owner: Owner {
+                org_id: OrgId::new("org".into()).unwrap(),
+                user_id: UserId::new("user".into()).unwrap(),
+            },
+            id: InstanceId::new(self.id.clone()).unwrap(),
+        }
+    }
+
+    fn commit(&self, base: Option<i64>, tasks: Vec<NewTask>, cause: Cause) -> Commit {
+        Commit {
+            instance: self.instance(),
+            base,
+            state: "0".into(),
+            tasks,
+            cause,
+        }
+    }
+
+    /// Stores the instance.
+    async fn create(&self) -> Result<Outcome, Error> {
+        let commit = self.commit(None, Vec::new(), Cause::Unnamed);
+        self.postgres.commit(&self.program, commit).await
+    }
+
+    async fn stop(&self) -> Result<bool, Error> {
+        self.postgres.stop(&self.program, &self.instance()).await
+    }
+
+    /// Tries to store the instance while it is blocked, and gives up again and again: at
+    /// first while it connects, and later while it waits for the other transaction.
+    async fn give_up_creating_many_times(&self) {
+        for millis in (0..100).step_by(5) {
+            let limit = Duration::from_millis(millis);
+            timeout(limit, self.create()).await.unwrap_err();
+        }
+    }
+
+    /// Stores the instance with a task, and claims that.
+    async fn create_and_claim(&self) -> ClaimedTask {
+        let task = NewTask {
+            id: Uuid::new_v4(),
+            command: "0".into(),
+            delay: Duration::ZERO,
+            max_attempts: None,
+        };
+        let commit = self.commit(None, vec![task], Cause::Unnamed);
+        let outcome = self.postgres.commit(&self.program, commit).await;
+        outcome.unwrap();
+        self.claim().await.unwrap().remove(0)
+    }
+
+    async fn claim(&self) -> Result<Vec<ClaimedTask>, Error> {
+        self.postgres.claim(&self.program, 1, 1, MINUTE).await
+    }
+
+    /// Stores the result of the task, and renews its lease meanwhile. Returns `None` for a
+    /// renewal that has to wait.
+    async fn complete_and_renew(
+        &self,
+        task: &ClaimedTask,
+        transaction: Transaction,
+    ) -> (Outcome, Option<bool>) {
+        let instance = &task.instance;
+        let snapshot = self.postgres.load(&self.program, instance).await.unwrap();
+        let base = snapshot.map(|snapshot| snapshot.version);
+        let result = self.commit(base, Vec::new(), Cause::Task(task.lease()));
+        let renew = async {
+            // Long enough for the commit to wait for the transaction.
+            sleep(Duration::from_millis(300)).await;
+            let continues = AttemptUse::Continues;
+            let renewal = self.postgres.reschedule(task.lease(), MINUTE, continues);
+            let renewed = timeout(Duration::from_secs(2), renewal).await;
+            transaction.roll_back().await;
+            renewed.ok().map(Result::unwrap)
+        };
+        let (outcome, renewed) = tokio::join!(self.postgres.commit(&self.program, result), renew);
+        (outcome.unwrap(), renewed)
+    }
+
+    /// Another transaction that creates the same instance, which a commit has to wait for.
+    async fn create_elsewhere(&self) -> Transaction {
+        let (program, id) = (self.program.as_str(), &self.id);
+        let insert = format!(
+            "INSERT INTO durable.instances (program, org_id, user_id, id, version, state)
+            VALUES ('{program}', 'org', 'user', '{id}', 1, '0')"
+        );
+        Transaction::begin(&insert).await
+    }
+
+    /// Another transaction that locks the instance.
+    async fn lock_elsewhere(&self) -> Transaction {
+        let id = &self.id;
+        let lock = format!("SELECT FROM durable.instances WHERE id = '{id}' FOR UPDATE");
+        Transaction::begin(&lock).await
+    }
+}
+
+/// On a connection of its own.
+struct Transaction {
+    connection: AsyncPgConnection,
+}
+
+impl Transaction {
+    async fn begin(statement: &str) -> Self {
+        let mut connection = AsyncPgConnection::establish(&url()).await.unwrap();
+        for statement in ["BEGIN", statement] {
+            let query = diesel::sql_query(statement);
+            query.execute(&mut connection).await.unwrap();
+        }
+        Self { connection }
+    }
+
+    /// Drops the operation once it waits for this transaction.
+    async fn cancel_once_blocked<T: Debug>(&mut self, operation: impl Future<Output = T>) {
+        let blocked = async {
+            let waiting =
+                "SELECT FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+            loop {
+                let query = diesel::sql_query(waiting);
+                if query.execute(&mut self.connection).await.unwrap() > 0 {
+                    return;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            ended = operation => panic!("it did not wait: {ended:?}"),
+            () = blocked => {}
+        }
+    }
+
+    async fn roll_back(mut self) {
+        let rollback = diesel::sql_query("ROLLBACK");
+        rollback.execute(&mut self.connection).await.unwrap();
+    }
+}
+
+#[derive(QueryableByName)]
 struct Name {
     #[diesel(sql_type = Text)]
     name: String,
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn migrating_keeps_to_its_own_schema() {
-    let postgres = Postgres::new(&url(), LIMITS).unwrap();
-    postgres.migrate().await.unwrap();
-    assert_eq!(postgres.migrate().await.unwrap(), Vec::<String>::new());
-
+/// Every table in the database, except those of Postgres itself.
+async fn tables() -> Vec<String> {
     let mut connection = AsyncPgConnection::establish(&url()).await.unwrap();
     let tables = diesel::sql_query(
         "SELECT schemaname || '.' || tablename AS name FROM pg_tables
         WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY name",
     );
     let tables: Vec<Name> = tables.load(&mut connection).await.unwrap();
-    let names: Vec<_> = tables.into_iter().map(|table| table.name).collect();
+    tables.into_iter().map(|table| table.name).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrating_again_changes_nothing() {
+    let setup = Setup::new().migrate().await;
+
+    let actual = setup.postgres.migrate().await.unwrap();
+
+    let expected = Vec::<String>::new();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrating_keeps_to_its_own_schema() {
+    Setup::new().migrate().await;
+
+    let actual = tables().await;
+
     let expected = [
         "durable.__diesel_schema_migrations",
         "durable.events",
         "durable.instances",
         "durable.tasks",
     ];
-    assert_eq!(names, expected);
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]
 async fn an_unreachable_database_fails_on_use_not_on_creation() {
-    // Port 1 is reserved and nothing listens on it.
-    let postgres = Postgres::new("postgres://app:hunter2@127.0.0.1:1/app", LIMITS).unwrap();
-    let error = claim(&postgres).await.unwrap_err();
+    let setup = Setup::new().url(UNREACHABLE).connect();
 
-    assert!(matches!(error, Error::Connection(_)));
-    assert!(!format!("{error:?}").contains("hunter2"));
+    let actual = setup.claim().await;
+
+    assert!(matches!(actual, Err(Error::Connection(_))), "{actual:?}");
+}
+
+#[tokio::test]
+async fn an_unreachable_database_does_not_reveal_the_password() {
+    let setup = Setup::new().url(UNREACHABLE).connect();
+
+    let actual = format!("{:?}", setup.claim().await);
+
+    assert!(!actual.contains("hunter2"), "{actual}");
 }
 
 #[test]
 fn an_invalid_url_is_rejected_without_quoting_it() {
-    let error = Postgres::new("postgres://app:hunter2@localhost:port/app", LIMITS)
-        .err()
-        .unwrap();
-    assert!(!format!("{error} {error:?}").contains("hunter2"));
+    let Setup { url, limits } = Setup::new().url("postgres://app:hunter2@localhost:port/app");
+
+    let actual = Postgres::new(&url, limits).err().map(|e| e.to_string());
+
+    let expected = Some("the database URL is not a valid Postgres connection string".into());
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slow_operation_is_limited_and_its_connection_is_replaced() {
-    let limits = Limits {
-        operation_timeout: Duration::from_millis(500),
-        ..LIMITS
-    };
-    let postgres = Postgres::new(&url(), limits).unwrap();
-    postgres.migrate().await.unwrap();
-    let id = Uuid::new_v4().to_string();
+async fn a_slow_operation_is_limited() {
+    // Connecting counts too, which takes a while on a busy machine.
+    let timeout = Duration::from_secs(2);
+    let setup = Setup::new().operation_timeout(timeout).migrate().await;
+    let _transaction = setup.create_elsewhere().await;
 
-    // A commit that creates the same instance has to wait for this transaction.
-    let mut other = AsyncPgConnection::establish(&url()).await.unwrap();
-    let insert = format!(
-        "INSERT INTO durable.instances (program, org_id, user_id, id, version, state)
-        VALUES ('test-database', 'org', 'user', '{id}', 1, '0')"
-    );
-    for statement in ["BEGIN", &insert] {
-        let query = diesel::sql_query(statement);
-        query.execute(&mut other).await.unwrap();
-    }
-    let error = create(&postgres, &id).await.unwrap_err();
-    assert!(matches!(error, Error::Timeout), "{error:?}");
+    let actual = setup.create().await;
 
-    let rollback = diesel::sql_query("ROLLBACK");
-    rollback.execute(&mut other).await.unwrap();
+    assert!(matches!(actual, Err(Error::Timeout)), "{actual:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connection_of_a_slow_operation_is_replaced() {
+    // Connecting counts too, which takes a while on a busy machine.
+    let timeout = Duration::from_secs(2);
+    let setup = Setup::new().operation_timeout(timeout).migrate().await;
+    let transaction = setup.create_elsewhere().await;
+    setup.create().await.unwrap_err();
+    transaction.roll_back().await;
+
     // The only connection of the pool would still be in use.
-    let outcome = create(&postgres, &id).await.unwrap();
-    assert_eq!(outcome, Outcome::Applied);
+    let actual = setup.create().await.unwrap();
+
+    let expected = Outcome::Applied;
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_can_be_renewed_while_the_result_waits_for_the_instance() {
-    let limits = Limits {
-        max_connections: 2,
-        ..LIMITS
-    };
-    let postgres = Postgres::new(&url(), limits).unwrap();
-    postgres.migrate().await.unwrap();
-    let id = Uuid::new_v4().to_string();
-    let program = ProgramId::new(format!("test-{id}")).unwrap();
-    let task = NewTask {
-        id: Uuid::new_v4(),
-        command: "0".into(),
-        delay: Duration::ZERO,
-        max_attempts: None,
-    };
-    let commit = Commit {
-        instance: instance(&id),
-        base: None,
-        state: "0".into(),
-        tasks: vec![task],
-        cause: Cause::Unnamed,
-    };
-    postgres.commit(&program, commit).await.unwrap();
-    let minute = Duration::from_secs(60);
-    let claimed = postgres.claim(&program, 1, 1, minute).await.unwrap();
-    let lease = claimed[0].lease();
+    let setup = Setup::new().max_connections(2).migrate().await;
+    let task = setup.create_and_claim().await;
+    let transaction = setup.lock_elsewhere().await;
 
-    let mut other = AsyncPgConnection::establish(&url()).await.unwrap();
-    let lock = format!("SELECT FROM durable.instances WHERE id = '{id}' FOR UPDATE");
-    for statement in ["BEGIN", &lock] {
-        let query = diesel::sql_query(statement);
-        query.execute(&mut other).await.unwrap();
-    }
-    let snapshot = postgres.load(&program, &instance(&id)).await.unwrap();
-    let result = Commit {
-        instance: instance(&id),
-        base: Some(snapshot.unwrap().version),
-        state: "1".into(),
-        tasks: Vec::new(),
-        cause: Cause::Task(lease),
-    };
-    let renew = async {
-        // Long enough for the commit to wait for the lock.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let renewal = postgres.reschedule(lease, minute, AttemptUse::Continues);
-        let renewed = tokio::time::timeout(Duration::from_secs(2), renewal).await;
-        let rollback = diesel::sql_query("ROLLBACK");
-        rollback.execute(&mut other).await.unwrap();
-        renewed.expect("the renewal had to wait").unwrap()
-    };
-    let (outcome, renewed) = tokio::join!(postgres.commit(&program, result), renew);
-    assert_eq!((outcome.unwrap(), renewed), (Outcome::Applied, true));
+    let actual = setup.complete_and_renew(&task, transaction).await;
+
+    let expected = (Outcome::Applied, Some(true));
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_commit_does_not_block_the_instance_for_others() {
-    let ours = Postgres::new(&url(), LIMITS).unwrap();
-    let theirs = Postgres::new(&url(), LIMITS).unwrap();
-    ours.migrate().await.unwrap();
-    let id = Uuid::new_v4().to_string();
+    let setup = Setup::new().migrate().await;
+    let mut transaction = setup.create_elsewhere().await;
+    transaction.cancel_once_blocked(setup.create()).await;
+    transaction.roll_back().await;
 
-    let mut other = begin(&insert(&id)).await;
-    cancel_once_blocked(create(&ours, &id), &mut other).await;
-    rollback(&mut other).await;
+    let actual = setup.another_process().create().await;
 
-    // Another process, so another pool. `Conflict` is fine: then ours was stored.
-    let outcome = create(&theirs, &id).await;
-    assert!(
-        matches!(outcome, Ok(Outcome::Applied | Outcome::Conflict)),
-        "{outcome:?}"
-    );
+    // A conflict is fine: then the cancelled commit was stored.
+    let is_expected = matches!(actual, Ok(Outcome::Applied | Outcome::Conflict));
+    assert!(is_expected, "{actual:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_stop_does_not_block_the_instance_for_others() {
-    let ours = Postgres::new(&url(), LIMITS).unwrap();
-    let theirs = Postgres::new(&url(), LIMITS).unwrap();
-    ours.migrate().await.unwrap();
-    let id = Uuid::new_v4().to_string();
-    create(&ours, &id).await.unwrap();
+    let setup = Setup::new().migrate().await;
+    setup.create().await.unwrap();
+    let mut transaction = setup.lock_elsewhere().await;
+    transaction.cancel_once_blocked(setup.stop()).await;
+    transaction.roll_back().await;
 
-    let lock = format!("SELECT FROM durable.instances WHERE id = '{id}' FOR UPDATE");
-    let mut other = begin(&lock).await;
-    let (program, instance) = (program(), instance(&id));
-    cancel_once_blocked(ours.stop(&program, &instance), &mut other).await;
-    rollback(&mut other).await;
+    let actual = setup.another_process().stop().await.unwrap();
 
-    // It never got to its COMMIT, so the instance still runs.
-    assert!(theirs.stop(&program, &instance).await.unwrap());
+    // The cancelled stop never got to its COMMIT, so the instance still ran.
+    let expected = true;
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn many_cancelled_operations_do_not_use_up_the_pool() {
-    let postgres = Postgres::new(&url(), LIMITS).unwrap();
-    postgres.migrate().await.unwrap();
-    let id = Uuid::new_v4().to_string();
+    let setup = Setup::new().migrate().await;
+    let transaction = setup.create_elsewhere().await;
+    setup.give_up_creating_many_times().await;
+    transaction.roll_back().await;
 
-    let mut other = begin(&insert(&id)).await;
-    // Some are cancelled while they connect, others while they wait for the lock.
-    for millis in (0..100).step_by(5) {
-        let limit = Duration::from_millis(millis);
-        let cancelled = tokio::time::timeout(limit, create(&postgres, &id)).await;
-        assert!(cancelled.is_err());
-    }
-    rollback(&mut other).await;
+    let actual = setup.create().await.unwrap();
 
-    let outcome = create(&postgres, &id).await.unwrap();
-    assert_eq!(outcome, Outcome::Applied);
-}
-
-/// Another transaction, which makes ours wait as any commit to the instance can.
-async fn begin(statement: &str) -> AsyncPgConnection {
-    let mut connection = AsyncPgConnection::establish(&url()).await.unwrap();
-    for statement in ["BEGIN", statement] {
-        let query = diesel::sql_query(statement);
-        query.execute(&mut connection).await.unwrap();
-    }
-    connection
-}
-
-/// Drops the operation once it waits for the transaction of `other`.
-async fn cancel_once_blocked<T: Debug>(
-    operation: impl Future<Output = T>,
-    other: &mut AsyncPgConnection,
-) {
-    let blocked = async {
-        let waiting = "SELECT FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))";
-        while diesel::sql_query(waiting).execute(other).await.unwrap() == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::select! {
-        ended = operation => panic!("it did not wait: {ended:?}"),
-        () = blocked => {}
-    }
-}
-
-async fn rollback(connection: &mut AsyncPgConnection) {
-    let rollback = diesel::sql_query("ROLLBACK");
-    rollback.execute(connection).await.unwrap();
-}
-
-fn insert(id: &str) -> String {
-    format!(
-        "INSERT INTO durable.instances (program, org_id, user_id, id, version, state)
-        VALUES ('test-database', 'org', 'user', '{id}', 1, '0')"
-    )
-}
-
-fn instance(id: &str) -> Instance {
-    Instance {
-        owner: Owner {
-            org_id: OrgId::new("org".into()).unwrap(),
-            user_id: UserId::new("user".into()).unwrap(),
-        },
-        id: InstanceId::new(id.into()).unwrap(),
-    }
-}
-
-async fn create(postgres: &Postgres, id: &str) -> Result<Outcome, Error> {
-    let commit = Commit {
-        instance: instance(id),
-        base: None,
-        state: "0".into(),
-        tasks: Vec::new(),
-        cause: Cause::Unnamed,
-    };
-    postgres.commit(&program(), commit).await
+    let expected = Outcome::Applied;
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_can_have_no_time_limit() {
-    let limits = Limits {
-        operation_timeout: Duration::MAX,
-        ..LIMITS
-    };
-    let postgres = Postgres::new(&url(), limits).unwrap();
-    postgres.migrate().await.unwrap();
-    let id = Uuid::new_v4().to_string();
-    assert_eq!(create(&postgres, &id).await.unwrap(), Outcome::Applied);
+    let setup = Setup::new().operation_timeout(Duration::MAX);
+    let setup = setup.migrate().await;
+
+    let actual = setup.create().await.unwrap();
+
+    let expected = Outcome::Applied;
+    assert_eq!(actual, expected);
 }
