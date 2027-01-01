@@ -62,47 +62,86 @@ impl Handler<Timer> for Pay {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_result_can_start_the_longest_timer() {
-    let url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
-    let limits = Limits {
-        operation_timeout: Duration::from_secs(5),
-        connection_timeout: Duration::from_secs(5),
-        max_connections: 10,
-    };
-    let postgres = Postgres::new(&url, limits).unwrap();
-    postgres.migrate().await.unwrap();
-    let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
-    let engine = Engine::new(Timer { id }, postgres);
-    let instance = Instance {
+/// What came of a start.
+#[derive(Debug, PartialEq)]
+struct Report {
+    state: Vec<String>,
+    payments: u32,
+}
+
+/// A program of its own on Postgres.
+struct Setup {
+    engine: Engine<Timer, Postgres>,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .expect("TEST_DATABASE_URL must name a Postgres database for tests; see docs/guide.md");
+        let limits = Limits {
+            operation_timeout: Duration::from_secs(5),
+            connection_timeout: Duration::from_secs(5),
+            max_connections: 10,
+        };
+        let postgres = Postgres::new(&url, limits).unwrap();
+        postgres.migrate().await.unwrap();
+        let id = ProgramId::new(format!("test-{}", Uuid::new_v4())).unwrap();
+        let engine = Engine::new(Timer { id }, postgres);
+        Self { engine }
+    }
+
+    async fn state(&self) -> Vec<String> {
+        self.engine.state(&instance()).await.unwrap().unwrap()
+    }
+
+    /// Sends the event, and lets a worker run until there is one more.
+    async fn execute(&self, event: &str) -> Report {
+        let options = WorkerOptions::builder()
+            .lease(Duration::from_secs(2))
+            .poll_interval(Duration::from_millis(20))
+            .store_timeout(Duration::from_secs(1))
+            .max_attempts(NonZeroU32::new(3).unwrap())
+            .build();
+        let pay = Pay::default();
+        let payments = pay.payments.clone();
+        let sent = self.engine.send(&instance(), event.into()).await;
+        sent.unwrap();
+
+        let worker = Worker::new(self.engine.clone(), pay, options);
+        let has_result = async {
+            while self.state().await.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), worker.run(has_result))
+            .await
+            .expect("the result was not stored");
+        Report {
+            state: self.state().await,
+            payments: payments.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn instance() -> Instance {
+    Instance {
         owner: Owner {
             org_id: OrgId::new("org".into()).unwrap(),
             user_id: UserId::new("user".into()).unwrap(),
         },
         id: InstanceId::new("1".into()).unwrap(),
-    };
-    engine.send(&instance, "start".into()).await.unwrap();
+    }
+}
 
-    let options = WorkerOptions::builder()
-        .lease(Duration::from_secs(2))
-        .poll_interval(Duration::from_millis(20))
-        .store_timeout(Duration::from_secs(1))
-        .max_attempts(NonZeroU32::new(3).unwrap())
-        .build();
-    let pay = Pay::default();
-    let payments = pay.payments.clone();
-    let worker = Worker::new(engine.clone(), pay, options);
-    let has_result = async {
-        while engine.state(&instance).await.unwrap().unwrap().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), worker.run(has_result))
-        .await
-        .expect("the result was not stored");
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_can_start_the_longest_timer() {
+    let setup = Setup::new().await;
 
-    let state = engine.state(&instance).await.unwrap().unwrap();
-    assert_eq!(state, ["start", "paid"]);
-    assert_eq!(payments.load(Ordering::Relaxed), 1);
+    let actual = setup.execute("start").await;
+
+    let expected = Report {
+        state: vec!["start".into(), "paid".into()],
+        payments: 1,
+    };
+    assert_eq!(actual, expected);
 }

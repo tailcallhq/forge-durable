@@ -114,64 +114,122 @@ mod tests {
         Game::Guessing { name, number: 3 }
     }
 
-    fn answer(answer: &str, game: Game) -> (Cmd<Command>, Game) {
-        GuessNumber.update(Event::Answered(answer.into()), game)
+    fn telling() -> Game {
+        Game::Telling { name: "Ada".into() }
+    }
+
+    fn deciding() -> Game {
+        Game::Deciding { name: "Ada".into() }
+    }
+
+    fn answer(answer: &str) -> Event {
+        Event::Answered(answer.into())
+    }
+
+    fn say(text: &str) -> Cmd<Command> {
+        Cmd::run(Command::Say(text.into()))
     }
 
     #[test]
-    fn tells_whether_the_guess_was_right() {
-        let name = String::from("Ada");
-        for (guess, result) in [
-            ("3", "You guessed right, Ada!"),
-            ("4", "You guessed wrong, Ada! The number was: 3"),
-        ] {
-            let say = Cmd::run(Command::Say(result.into()));
-            let telling = Game::Telling { name: name.clone() };
-            assert_eq!(answer(guess, guessing()), (say, telling));
-        }
+    fn tells_that_the_guess_was_right() {
+        let setup = guessing();
+
+        let actual = GuessNumber.update(answer("3"), setup);
+
+        let expected = (say("You guessed right, Ada!"), telling());
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn asks_to_continue_once_the_result_is_said() {
-        let telling = Game::Telling { name: "Ada".into() };
-        let deciding = Game::Deciding { name: "Ada".into() };
-        let question = ask("Do you want to continue, Ada? (y/n)");
-        assert_eq!(
-            GuessNumber.update(Event::Said, telling),
-            (question, deciding)
-        );
+    fn tells_the_number_if_the_guess_was_wrong() {
+        let setup = guessing();
+
+        let actual = GuessNumber.update(answer("4"), setup);
+
+        let expected = (say("You guessed wrong, Ada! The number was: 3"), telling());
+        assert_eq!(actual, expected);
     }
 
     #[test]
     fn asks_again_for_the_same_number_after_nonsense() {
-        let again = ask("That is not a number. Please guess again:");
-        assert_eq!(answer("three", guessing()), (again, guessing()));
+        let setup = guessing();
+
+        let actual = GuessNumber.update(answer("three"), setup);
+
+        let expected = (ask("That is not a number. Please guess again:"), guessing());
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn continues_only_on_request() {
-        let deciding = || Game::Deciding { name: "Ada".into() };
-        let picking = Game::Picking { name: "Ada".into() };
-        let pick = Cmd::run(Command::PickNumber);
-        assert_eq!(answer("y", deciding()), (pick, picking));
-        let exit = Cmd::run(Command::Exit);
-        assert_eq!(answer("n", deciding()), (exit, Game::Leaving));
-        let again = ask("Please answer y or n:");
-        assert_eq!(answer("maybe", deciding()), (again, deciding()));
+    fn asks_to_continue_once_the_result_is_said() {
+        let setup = telling();
+
+        let actual = GuessNumber.update(Event::Said, setup);
+
+        let expected = (ask("Do you want to continue, Ada? (y/n)"), deciding());
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn is_over_once_the_player_has_left() {
-        let exit = Cmd::run(Command::Exit);
-        let left = GuessNumber.update(Event::Left, guessing());
-        assert_eq!(left, (exit, Game::Leaving));
-        let over = GuessNumber.update(Event::Exited, Game::Leaving);
-        assert_eq!(over, (Cmd::none(), Game::Over));
+    fn picks_another_number_on_yes() {
+        let setup = deciding();
+
+        let actual = GuessNumber.update(answer("y"), setup);
+
+        let expected = (
+            Cmd::run(Command::PickNumber),
+            Game::Picking { name: "Ada".into() },
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn exits_on_no() {
+        let setup = deciding();
+
+        let actual = GuessNumber.update(answer("n"), setup);
+
+        let expected = (Cmd::run(Command::Exit), Game::Leaving);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn asks_again_whether_to_continue_after_nonsense() {
+        let setup = deciding();
+
+        let actual = GuessNumber.update(answer("maybe"), setup);
+
+        let expected = (ask("Please answer y or n:"), deciding());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn exits_when_the_player_leaves() {
+        let setup = guessing();
+
+        let actual = GuessNumber.update(Event::Left, setup);
+
+        let expected = (Cmd::run(Command::Exit), Game::Leaving);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn is_over_after_the_exit() {
+        let setup = Game::Leaving;
+
+        let actual = GuessNumber.update(Event::Exited, setup);
+
+        let expected = (Cmd::none(), Game::Over);
+        assert_eq!(actual, expected);
     }
 
     #[test]
     fn starting_again_does_not_restart_a_running_game() {
-        let resumed = GuessNumber.update(Event::Started, guessing());
-        assert_eq!(resumed, (Cmd::none(), guessing()));
+        let setup = guessing();
+
+        let actual = GuessNumber.update(Event::Started, setup);
+
+        let expected = (Cmd::none(), guessing());
+        assert_eq!(actual, expected);
     }
 }

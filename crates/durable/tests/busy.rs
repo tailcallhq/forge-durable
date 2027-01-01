@@ -77,48 +77,104 @@ impl Handler<Import> for Log {
     }
 }
 
-/// The state and the log after this many seconds, with a stop after 1 s if asked for.
-async fn run(lease: u64, seconds: u64, stop: bool) -> (Vec<String>, Vec<String>) {
-    let engine = Engine::new(Import, Memory::default());
-    let owner = Owner {
-        org_id: OrgId::new("org".into()).unwrap(),
-        user_id: UserId::new("user".into()).unwrap(),
-    };
-    let instance = Instance {
-        owner,
-        id: InstanceId::new("1".into()).unwrap(),
-    };
-    engine.send(&instance, "start".into()).await.unwrap();
-    let options = WorkerOptions::builder()
-        .lease(Duration::from_secs(lease))
-        .build();
-    let log = Log::default();
-    let worker = Worker::new(engine.clone(), log.clone(), options);
-    let begun = Instant::now();
-    tokio::spawn(async move { worker.run(std::future::pending()).await });
-    sleep(Duration::from_secs(1)).await;
-    if stop {
-        engine.stop(&instance).await.unwrap();
+#[derive(Debug, PartialEq)]
+struct Report {
+    state: Vec<String>,
+    /// When each attempt started and ended, in order.
+    log: Vec<String>,
+}
+
+impl Report {
+    fn new<const S: usize, const L: usize>(state: [&str; S], log: [&str; L]) -> Self {
+        Self {
+            state: state.map(str::to_owned).into(),
+            log: log.map(str::to_owned).into(),
+        }
     }
-    sleep(Duration::from_secs(seconds).saturating_sub(begun.elapsed())).await;
-    let log = log.0.lock().unwrap().clone();
-    (engine.state(&instance).await.unwrap().unwrap(), log)
+}
+
+/// A worker with one busy command.
+struct Setup {
+    lease: Duration,
+    stop: bool,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let lease = seconds(30);
+        Self { lease, stop: false }
+    }
+
+    fn lease(self, lease: Duration) -> Self {
+        Self { lease, ..self }
+    }
+
+    fn stop_after_a_second(self) -> Self {
+        Self { stop: true, ..self }
+    }
+
+    /// Lets the worker run for this long.
+    async fn execute(&self, duration: Duration) -> Report {
+        let (engine, instance) = (Engine::new(Import, Memory::default()), instance());
+        engine.send(&instance, "start".into()).await.unwrap();
+        let options = WorkerOptions::builder().lease(self.lease).build();
+        let log = Log::default();
+        let worker = Worker::new(engine.clone(), log.clone(), options);
+        let begun = Instant::now();
+        tokio::spawn(async move { worker.run(std::future::pending()).await });
+        sleep(seconds(1)).await;
+        if self.stop {
+            engine.stop(&instance).await.unwrap();
+        }
+        sleep(duration.saturating_sub(begun.elapsed())).await;
+        let log = log.0.lock().unwrap().clone();
+        Report {
+            state: engine.state(&instance).await.unwrap().unwrap(),
+            log,
+        }
+    }
+}
+
+fn instance() -> Instance {
+    Instance {
+        owner: Owner {
+            org_id: OrgId::new("org".into()).unwrap(),
+            user_id: UserId::new("user".into()).unwrap(),
+        },
+        id: InstanceId::new("1".into()).unwrap(),
+    }
+}
+
+fn seconds(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_busy_command_keeps_its_lease() {
-    let (state, log) = run(2, 8, false).await;
-    assert_eq!(state, ["start", "middle", "done"], "{log:?}");
+    let setup = Setup::new().lease(seconds(2));
+
+    let actual = setup.execute(seconds(8)).await;
+
+    let expected = Report::new(["start", "middle", "done"], ["start 1", "end 1"]);
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_busy_command_is_dropped_by_a_stop() {
-    let (_, log) = run(30, 3, true).await;
-    assert_eq!(log, ["start 1", "end 1"]);
+    let setup = Setup::new().stop_after_a_second();
+
+    let actual = setup.execute(seconds(3)).await;
+
+    let expected = Report::new(["start"], ["start 1", "end 1"]);
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn events_of_a_busy_command_arrive_while_it_runs() {
-    let (state, _) = run(30, 4, false).await;
-    assert_eq!(state, ["start", "middle"]);
+    let setup = Setup::new();
+
+    let actual = setup.execute(seconds(4)).await;
+
+    let expected = Report::new(["start", "middle"], ["start 1"]);
+    assert_eq!(actual, expected);
 }

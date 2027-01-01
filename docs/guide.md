@@ -75,6 +75,8 @@ Implement `durable::Storage`, whose methods say what they must do. A caller can 
 
 The tests of `durable-postgres` need a real Postgres, which they write to. [cargo-nextest](https://nexte.st) runs all tests in parallel.
 
+To reproduce a race condition, write a test with `Setup::race` in `crates/durable/tests/worker.rs`. It runs on Tokio's paused clock and repeats the same steps with 200 seeds, which decide how long each call to the storage takes. A failure names the first seed for each outcome. Postgres and the JSON file cannot follow that clock, so their tests use real time.
+
 ```bash
 docker compose up -d --wait
 export TEST_DATABASE_URL=postgres://app:app@localhost:5436/app_test

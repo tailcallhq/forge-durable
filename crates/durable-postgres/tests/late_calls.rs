@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use durable::{
-    Cmd, Engine, Failure, Instance, InstanceId, OrgId, Owner, Program, ProgramId, Storage, UserId,
+    Cmd, Engine, Error, Failure, Instance, InstanceId, OrgId, Owner, Program, ProgramId, Storage,
+    UserId,
 };
 use durable_postgres::{Limits, Postgres};
 use pretty_assertions::assert_eq;
@@ -109,24 +110,45 @@ async fn commit_during<T>(call: impl Future<Output = T>, mut late: AsyncPgConnec
     }
 }
 
-/// Whether the instance is stopped, and how many of its tasks can be claimed.
-async fn outcome(engine: &Engine<Jobs, Postgres>) -> (bool, usize) {
+#[derive(Debug, PartialEq)]
+struct Report {
+    /// What the call returned.
+    changed: bool,
+    is_stopped: bool,
+    claimable: usize,
+}
+
+/// Lets the late call take effect during this one, and reports what that led to.
+async fn report(
+    engine: &Engine<Jobs, Postgres>,
+    call: impl Future<Output = Result<bool, Error<durable_postgres::Error>>>,
+    late: AsyncPgConnection,
+) -> Report {
+    let changed = commit_during(call, late).await.unwrap();
     let (storage, program) = (engine.storage(), engine.program().id());
     let snapshot = storage.load(&program, &instance()).await.unwrap();
     let claimed = storage.claim(&program, 10, 10, Duration::from_secs(60));
-    (snapshot.unwrap().is_stopped, claimed.await.unwrap().len())
+    Report {
+        changed,
+        is_stopped: snapshot.unwrap().is_stopped,
+        claimable: claimed.await.unwrap().len(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instance_stays_stopped_after_a_stop_that_met_a_late_resume() {
     let engine = start().await;
-    assert!(engine.stop(&instance()).await.unwrap());
+    engine.stop(&instance()).await.unwrap();
     let late_resume = begin(&engine, false).await;
 
-    let stopped = commit_during(engine.stop(&instance()), late_resume).await;
+    let actual = report(&engine, engine.stop(&instance()), late_resume).await;
 
-    assert!(stopped.unwrap());
-    assert_eq!(outcome(&engine).await, (true, 0));
+    let expected = Report {
+        changed: true,
+        is_stopped: true,
+        claimable: 0,
+    };
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -134,8 +156,12 @@ async fn an_instance_goes_on_after_a_resume_that_met_a_late_stop() {
     let engine = start().await;
     let late_stop = begin(&engine, true).await;
 
-    let resumed = commit_during(engine.resume(&instance()), late_stop).await;
+    let actual = report(&engine, engine.resume(&instance()), late_stop).await;
 
-    assert!(resumed.unwrap());
-    assert_eq!(outcome(&engine).await, (false, 1));
+    let expected = Report {
+        changed: true,
+        is_stopped: false,
+        claimable: 1,
+    };
+    assert_eq!(actual, expected);
 }

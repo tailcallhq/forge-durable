@@ -30,11 +30,22 @@ async fn two_reminders(dir: &Path) -> [String; 2] {
 }
 
 #[tokio::test]
+async fn reminders_start_with_the_first() {
+    let setup = tempfile::tempdir().unwrap();
+
+    let actual = two_reminders(setup.path()).await;
+
+    let expected = [1, 2].map(|number| format!("Reminder {number}: time to stretch!"));
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
 async fn killed_reminders_go_on_where_they_were() {
-    let dir = tempfile::tempdir().unwrap();
-    let reminder = |number| format!("Reminder {number}: time to stretch!");
-    let first = two_reminders(dir.path()).await;
-    assert_eq!(first, [reminder(1), reminder(2)]);
-    let second = two_reminders(dir.path()).await;
-    assert_eq!(second, [reminder(3), reminder(4)]);
+    let setup = tempfile::tempdir().unwrap();
+    two_reminders(setup.path()).await;
+
+    let actual = two_reminders(setup.path()).await;
+
+    let expected = [3, 4].map(|number| format!("Reminder {number}: time to stretch!"));
+    assert_eq!(actual, expected);
 }
