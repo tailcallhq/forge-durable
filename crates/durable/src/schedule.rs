@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::DateTime;
 use chrono_tz::Tz;
 use croner::Cron;
-use croner::parser::{CronParser, Year};
+use croner::parser::{CronParser, FixedTimeRule, Year};
 use serde::{Deserialize, Serialize};
 
 use crate::InvalidSchedule;
@@ -30,11 +30,15 @@ struct Stored {
 impl Schedule {
     /// `cron` has the usual five fields, such as `0 9 * * MON-FRI`, and can have one for
     /// the seconds before them. `time_zone` is an IANA name, such as `Europe/Berlin`.
+    /// Its times are fixed, see [`Self::next`], if seconds, minutes and hours have no `*` or `/`.
     pub fn cron(cron: &str, time_zone: &str) -> Result<Self, InvalidSchedule> {
         let invalid = |reason| InvalidSchedule { reason };
         let text = cron.to_owned();
         // Without years there is always a next time, unless it never matches at all.
-        let parser = CronParser::builder().year(Year::Disallowed).build();
+        let parser = CronParser::builder()
+            .year(Year::Disallowed)
+            .fixed_time_rule(FixedTimeRule::NoWildcard)
+            .build();
         let cron = parser
             .parse(cron)
             .map_err(|error| invalid(format!("{text:?}: {error}")))?;
@@ -180,6 +184,64 @@ mod tests {
         let actual = next("30 2 * * *", "Europe/Berlin", "2026-10-25T00:30:00Z");
 
         let expected = "2026-10-26T01:30:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn lists_and_ranges_lose_no_time_that_the_clocks_skip() {
+        let crons = ["30 2,14 * * *", "0,30 2 * * *", "30 1-3 * * *"];
+
+        let actual = crons.map(|cron| next(cron, "Europe/Berlin", "2026-03-29T00:30:00Z"));
+
+        let expected = ["2026-03-29T01:00:00Z"; 3];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn times_that_meet_after_a_gap_come_once() {
+        // 02:00 and 02:30 do not exist, and 03:00 is right after the gap.
+        let actual = next("0,30 2,3 * * *", "Europe/Berlin", "2026-03-29T01:00:00Z");
+
+        let expected = "2026-03-29T01:30:00Z";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn lists_and_ranges_do_not_repeat_a_time_that_the_clocks_repeat() {
+        let crons = ["30 2,14 * * *", "0,30 2 * * *", "30 1-3 * * *"];
+
+        let actual = crons.map(|cron| next(cron, "Europe/Berlin", "2026-10-25T00:30:00Z"));
+
+        let expected = [
+            "2026-10-25T13:30:00Z",
+            "2026-10-26T01:00:00Z",
+            "2026-10-25T02:30:00Z",
+        ];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn wildcards_and_steps_skip_the_gap() {
+        let crons = ["30 * * * *", "30 */2 * * *", "30 0-23/2 * * *"];
+
+        let actual = crons.map(|cron| next(cron, "Europe/Berlin", "2026-03-29T00:30:00Z"));
+
+        let expected = [
+            "2026-03-29T01:30:00Z",
+            "2026-03-29T02:30:00Z",
+            "2026-03-29T02:30:00Z",
+        ];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn wildcards_and_steps_run_again_in_a_repeated_hour() {
+        // 02:45 the first time. The clocks then go back to 02:00.
+        let crons = ["*/15 * * * *", "0 * * * *", "0 */2 * * *", "0 0-23/2 * * *"];
+
+        let actual = crons.map(|cron| next(cron, "Europe/Berlin", "2026-10-25T00:45:00Z"));
+
+        let expected = ["2026-10-25T01:00:00Z"; 4];
         assert_eq!(actual, expected);
     }
 
