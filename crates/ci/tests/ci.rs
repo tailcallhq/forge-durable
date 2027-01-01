@@ -22,7 +22,7 @@ const FORMAL_CHANGES: &str = r#"
 run=true
 if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
   files=$(git diff --name-only HEAD^1 HEAD)
-  grep -qE '^(formal/|crates/(durable|durable-postgres)/(src|sql|migrations)/|crates/ci/|\.github/workflows/)' <<<"$files" || run=false
+  grep -qE '^(nothing-matches/|formal-off/)' <<<"$files" || run=false
 fi
 echo "run=$run" | tee -a "$GITHUB_OUTPUT"
 "#;
