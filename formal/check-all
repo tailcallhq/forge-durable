@@ -1,12 +1,30 @@
 #!/bin/sh
-# Runs the checks and compares how each one ends with what is expected: formal/check-all [quick]
-# `quick` leaves out the longer ones. Exits with 0 only if all end as expected.
+# Runs the checks and compares how each one ends with what is expected: formal/check-all [quick] [<part>/<parts>]
+# `quick` leaves out the longer ones. `2/4` runs the second of 4 parts, as CI does.
+# Exits with 0 only if all end as expected.
 # The output of each check, with its counterexample, is in formal/.cache/results.
 set -u
 here=$(cd "$(dirname "$0")" && pwd) || exit 2
 out=$here/.cache/results
 mkdir -p "$out" || exit 2
-bad=0
+bad=0 part=1 parts=1 seen=0 ran=0
+
+share=${1:-1/1}
+[ "$share" != quick ] || share=${2:-1/1}
+case $share in
+  *[!0-9/]* | */*/* | /* | */) echo "unknown argument: $share" >&2; exit 2 ;;
+  */*) part=${share%/*} parts=${share#*/} ;;
+  *) echo "unknown argument: $share" >&2; exit 2 ;;
+esac
+[ "$part" -ge 1 ] && [ "$part" -le "$parts" ] || { echo "no such part: $part/$parts" >&2; exit 2; }
+
+# Deals the checks out to the parts in turn, so that the longer ones at the end are spread.
+skipped() {
+  seen=$((seen + 1))
+  [ $(((seen - 1) % parts + 1)) -ne "$part" ] && return 0
+  ran=$((ran + 1))
+  return 1
+}
 
 report() { # <as-expected|UNEXPECTED> <config> <what is expected> <details>
   [ "$1" = as-expected ] || bad=1
@@ -14,6 +32,7 @@ report() { # <as-expected|UNEXPECTED> <config> <what is expected> <details>
 }
 
 check() { # <module> <config> <"holds", or the property that must fail>
+  skipped && return
   log=$out/$2.out
   "$here/tlc" "$1.tla" "$2.cfg" >"$log" 2>&1
   code=$?
@@ -29,12 +48,15 @@ check() { # <module> <config> <"holds", or the property that must fail>
   found=$(grep 'distinct states found' "$log" | tail -1 | sed 's/.* generated.*, \([0-9,]* distinct states\) found.*/\1/')
   took=$(sed -n 's/^Finished in \(.*\) at .*/\1/p' "$log")
   report $verdict "$2" "$expected" "exit $code, $found, $took"
+  [ $verdict = as-expected ] || tail -n 300 "$log"
 }
 
 # Without and with the view, the same views must be reached.
 compare_views() {
+  skipped && return
   for config in viewcheck-full viewcheck-view; do
-    "$here/tlc" viewcheck.tla $config.cfg >"$out/$config.out" 2>&1 || { report UNEXPECTED $config holds "exit $?"; return; }
+    "$here/tlc" viewcheck.tla $config.cfg >"$out/$config.out" 2>&1 ||
+      { report UNEXPECTED $config holds "exit $?"; tail -n 300 "$out/$config.out"; return; }
     # TLC may break a long value over several lines.
     awk '/^<< *"V"/ { if (v) print v; v = $0; next } v && /^ / { v = v $0; next }
       { if (v) print v; v = "" } END { if (v) print v }' "$out/$config.out" | tr -d ' ' | sort -u >"$out/$config.views"
@@ -44,6 +66,11 @@ compare_views() {
   [ "$count" -gt 1 ] && cmp -s "$out/viewcheck-full.views" "$out/viewcheck-view.views" && verdict=as-expected
   report $verdict viewcheck "same views with and without VIEW" "$count views"
 }
+
+for config in "$here"/models/*.cfg; do
+  name=$(basename "$config" .cfg)
+  grep -qE "^[^#]* $name( |;|\$)" "$0" || report UNEXPECTED "$name" "a check in this script" "not listed"
+done
 
 check durable small holds
 check durable three holds
@@ -100,4 +127,6 @@ if [ "${1:-}" != quick ]; then
   check wake wake-two holds
   check wake wake-conc2 holds
 fi
+echo "part $part of $parts: ran $ran of $seen checks"
+[ $ran -gt 0 ] || bad=1
 exit $bad
