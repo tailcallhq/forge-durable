@@ -1,0 +1,156 @@
+------------------------------ MODULE attempts ------------------------------
+(* Can an attempt number that AttemptUse::Unused gave back let a late    *)
+(* call of an earlier holder change the task of the present one?             *)
+(* Comments name the code that a step follows: Worker::* in                  *)
+(* crates/durable/src/worker.rs, *.sql in crates/durable-postgres/sql.       *)
+(* ../README.md names the commit.                                            *)
+(* ONE task. Versions of the instance are left out: a commit is refused only *)
+(* for its lease, so the model allows more than the code. A lease is valid   *)
+(* or ended, without time. Faults are not counted: only attempts are, by Cap.*)
+EXTENDS Naturals, FiniteSets, TLC
+
+CONSTANTS Old,         \* workers of a release that cannot read the command
+          New,         \* workers that can
+          MaxAttempts, \* of the command
+          Cap,         \* the highest attempt number that is explored
+          MaxLate,     \* statements on their way at once whose caller is gone
+          Faults,      \* FALSE: no crash, error, late statement or ended lease
+          MaxStops,    \* 0: never stopped; otherwise any number of stops
+          Break        \* changes made on purpose, normally {}
+Workers == Old \cup New
+
+VARIABLES st, attempts, expired, held,  \* the row in durable.tasks
+          w,                            \* the workers
+          late,                         \* sent, given up by the caller, not run yet
+          starts, results, bad          \* ghosts
+vars == <<st, attempts, expired, held, w, late, starts, results, bad>>
+row  == <<st, attempts, expired, held>>
+
+\* cur is a ghost: whether no one has claimed the task since this holder did.
+Idle == [pc |-> "idle", a |-> 0, cur |-> FALSE]
+Init == /\ st = "queued" /\ attempts = 0 /\ expired = FALSE /\ held = FALSE
+        /\ w = [x \in Workers |-> Idle] /\ late = {}
+        /\ starts = 0 /\ results = 0 /\ bad = {}
+
+\* lock_task.sql, remove_task.sql, reschedule.sql
+Passes(a) == /\ st = "leased" \/ "leased" \in Break
+             /\ st # "gone" /\ attempts = a
+Mark(k, a, cur) == bad' = IF Passes(a) /\ ~cur THEN bad \cup {k} ELSE bad
+
+\* What a statement of the holder of attempt `a` does when the database runs it.
+Run(k, a, cur) ==
+  /\ Mark(k, a, cur)
+  /\ IF ~Passes(a) THEN UNCHANGED <<row, results>>
+     ELSE CASE k = "unused" ->                       \* Worker::process, reschedule.sql
+                 /\ st' = "queued" /\ attempts' = attempts - 1 /\ expired' = FALSE
+                 /\ UNCHANGED <<held, results>>
+            [] k = "counts" ->                       \* Worker::process, reschedule.sql
+                 /\ st' = "queued" /\ expired' = FALSE
+                 /\ UNCHANGED <<attempts, held, results>>
+            [] k = "renew" ->                        \* Worker::hold, reschedule.sql
+                 /\ st' = "leased" /\ expired' = FALSE
+                 /\ UNCHANGED <<attempts, held, results>>
+            [] k = "mid" -> UNCHANGED <<row, results>>      \* Worker::perform, lock_task.sql
+            [] k = "final" ->                        \* Worker::finish, remove_task.sql
+                 /\ st' = "gone" /\ expired' = FALSE /\ results' = results + 1
+                 /\ UNCHANGED <<attempts, held>>
+
+\* The caller gave up (timeout, cancelled, crash), but the statement still arrives.
+Send(k, x) == /\ Faults /\ Cardinality(late) < MaxLate
+              /\ late' = late \cup {[k |-> k, a |-> w[x].a, cur |-> w[x].cur]}
+              /\ UNCHANGED <<row, results, bad>>
+Arrive(r) ==
+  /\ r \in late /\ Run(r.k, r.a, r.cur)
+  \* Renewals and results are sent again and again, so there may be more of the same.
+  /\ late' = late \ {r} \/ (r.k \in {"renew", "mid", "final"} /\ late' = late)
+  /\ UNCHANGED <<w, starts>>
+
+----------------------------------------------------------------------------
+\* claim.sql. Every other holder is an earlier one from now on.
+Claim(x) ==
+  /\ w[x].pc = "idle" /\ ~held /\ attempts < Cap
+  /\ st = "queued" \/ (st = "leased" /\ expired)
+  /\ st' = "leased" /\ attempts' = attempts + 1 /\ expired' = FALSE
+  /\ late' = {[r EXCEPT !.cur = FALSE] : r \in late}
+  /\ \E answered \in {TRUE} \cup (IF Faults THEN {FALSE} ELSE {}) :
+       w' = [y \in Workers |->
+              IF y = x /\ answered
+              THEN [pc |-> IF x \in Old THEN "old" ELSE "start", a |-> attempts + 1, cur |-> TRUE]
+              ELSE [w[y] EXCEPT !.cur = FALSE]]
+  /\ UNCHANGED <<held, starts, results, bad>>
+
+Become(x, pc) == w' = [w EXCEPT ![x] = IF pc = "idle" THEN Idle ELSE [@ EXCEPT !.pc = pc]]
+
+\* Worker::process, a command it cannot read: one call, not repeated after an error, and no renewal beside it.
+Unread(x) ==
+  /\ w[x].pc = "old" /\ UNCHANGED starts
+  /\ \/ /\ Run("unused", w[x].a, w[x].cur) /\ UNCHANGED late
+        /\ Become(x, "idle") \/ ("tryagain" \in Break /\ Become(x, "old"))
+     \/ Send("unused", x) /\ Become(x, "idle")
+
+\* Worker::process
+Start(x) ==
+  /\ w[x].pc = "start"
+  /\ IF w[x].a > MaxAttempts THEN Become(x, "final") /\ UNCHANGED <<starts, bad>>
+     ELSE /\ Become(x, "run") /\ starts' = starts + 1
+          /\ bad' = IF ~Faults /\ MaxStops = 0 /\ w[x].a # starts + 1
+                    THEN bad \cup {"attempt that never started was counted"} ELSE bad
+  /\ UNCHANGED <<row, late, results>>
+
+\* Worker::process: Ok, or an error with or without another attempt.
+Return(x) == /\ w[x].pc = "run"
+             /\ Become(x, "final") \/ (w[x].a < MaxAttempts /\ Become(x, "retry"))
+             /\ UNCHANGED <<row, late, starts, results, bad>>
+
+\* Worker::process: the renewal is dropped first; one call, not repeated.
+Retry(x) == /\ w[x].pc = "retry" /\ Become(x, "idle") /\ UNCHANGED starts
+            /\ (Run("counts", w[x].a, w[x].cur) /\ UNCHANGED late) \/ Send("counts", x)
+
+\* Worker::perform, Worker::store: an event while the handler runs. Refused: the handler is dropped.
+Mid(x) == /\ w[x].pc = "run" /\ UNCHANGED starts
+          /\ \/ /\ Run("mid", w[x].a, w[x].cur) /\ UNCHANGED late
+                /\ IF Passes(w[x].a) THEN UNCHANGED w ELSE Become(x, "idle")
+             \/ Send("mid", x) /\ UNCHANGED w
+
+\* Worker::finish, Worker::store: tried again after an error, also when it was stored.
+Finish(x) == /\ w[x].pc = "final" /\ UNCHANGED starts
+             /\ \/ /\ Run("final", w[x].a, w[x].cur) /\ UNCHANGED late
+                   /\ Become(x, "idle") \/ (Faults /\ UNCHANGED w)
+                \/ Send("final", x) /\ UNCHANGED w
+
+\* Worker::hold. Refused: the handler is dropped, but not a result (Worker::finish).
+Renew(x) == /\ w[x].pc \in {"run", "final"} /\ UNCHANGED starts
+            /\ \/ /\ Run("renew", w[x].a, w[x].cur) /\ UNCHANGED late
+                  /\ IF ~Passes(w[x].a) /\ w[x].pc = "run" THEN Become(x, "idle") ELSE UNCHANGED w
+               \/ Send("renew", x) /\ UNCHANGED w
+
+\* A crash, a store_timeout, a lease that is over by the holder's own clock.
+Quit(x) == /\ Faults /\ w[x].pc # "idle" /\ Become(x, "idle")
+           /\ UNCHANGED <<row, late, starts, results, bad>>
+Expire  == /\ Faults /\ st = "leased" /\ ~expired /\ expired' = TRUE
+           /\ UNCHANGED <<st, attempts, held, w, late, starts, results, bad>>
+\* hold_tasks.sql, release_tasks.sql
+Stop    == /\ MaxStops > 0 /\ st # "gone" /\ ~held /\ held' = TRUE
+           /\ st' = "queued" /\ expired' = FALSE
+           /\ UNCHANGED <<attempts, w, late, starts, results, bad>>
+Resume  == /\ held /\ held' = FALSE
+           /\ UNCHANGED <<st, attempts, expired, w, late, starts, results, bad>>
+
+Next == \/ \E x \in Workers : \/ Claim(x) \/ Unread(x) \/ Start(x) \/ Return(x) \/ Retry(x)
+                              \/ Mid(x) \/ Finish(x) \/ Renew(x) \/ Quit(x)
+        \/ \E r \in late : Arrive(r)
+        \/ Expire \/ Stop \/ Resume
+
+----------------------------------------------------------------------------
+\* No statement of an earlier holder passes the check of the lease, and (config
+\* `attempts-count`, without faults) only attempts that started are counted.
+OnlyTheHolder == bad = {}
+StartLimit    == starts <= MaxAttempts
+ResultOnce    == results <= 1 /\ (st = "gone" <=> results = 1)
+\* Why it holds: who still has a statement to send never has the number of a new lease.
+Handles == {[a |-> w[x].a, cur |-> w[x].cur] : x \in {y \in Workers : w[y].pc # "idle"}}
+             \cup {[a |-> r.a, cur |-> r.cur] : r \in late}
+StaleBelow == st # "gone" => \A h \in Handles :
+                ~h.cur => h.a < attempts \/ (h.a = attempts /\ st = "queued")
+Symmetry == Permutations(Old) \cup Permutations(New)
+=============================================================================

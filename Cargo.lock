@@ -454,6 +454,7 @@ dependencies = [
  "durable",
  "durable-json",
  "pretty_assertions",
+ "scopeguard",
  "serde",
  "tempfile",
  "thiserror",

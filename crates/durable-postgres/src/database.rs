@@ -6,6 +6,7 @@ use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::deadpool::{Object, Pool};
 use diesel_async::{AsyncMigrationHarness, AsyncPgConnection, SimpleAsyncConnection};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+use scopeguard::{ScopeGuard, guard};
 use tokio::time::{Instant, timeout_at};
 
 use crate::error::{Error, InvalidDatabaseUrl};
@@ -69,24 +70,24 @@ impl Database {
     }
 
     /// Runs the queries of one operation on a connection, within a time limit. After
-    /// [`Error::Timeout`] the outcome is unknown: Postgres may still complete the
-    /// statement, so a write may have been stored.
+    /// [`Error::Timeout`], or if the caller drops the future, the outcome is unknown:
+    /// Postgres may still complete the statement, so a write may have been stored.
     pub async fn run<T>(
         &self,
         queries: impl AsyncFnOnce(&mut AsyncPgConnection) -> QueryResult<T>,
     ) -> Result<T, Error> {
         let deadline = Instant::now() + self.operation_timeout;
-        let mut connection = timeout_at(deadline, self.pool.get())
+        let connection = timeout_at(deadline, self.pool.get())
             .await
             .map_err(|_| Error::Timeout)??;
+        // Closed instead of reused if the queries do not end, also when the caller
+        // drops this future: a statement may still run, or a transaction be open.
+        let mut connection = guard(connection, |unfinished| drop(Object::take(unfinished)));
 
-        let outcome = timeout_at(deadline, queries(&mut connection)).await;
-        let Ok(result) = outcome else {
-            // Closed instead of reused: the statement may still be running on
-            // it, and would hold up the next operation.
-            drop(Object::take(connection));
-            return Err(Error::Timeout);
-        };
+        let result = timeout_at(deadline, queries(&mut connection))
+            .await
+            .map_err(|_| Error::Timeout)?;
+        drop(ScopeGuard::into_inner(connection)); // Back to the pool.
         result.map_err(Error::Query)
     }
 }
