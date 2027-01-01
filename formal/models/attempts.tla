@@ -69,8 +69,12 @@ Arrive(r) ==
 ----------------------------------------------------------------------------
 \* claim.sql. Every other holder is an earlier one from now on. A slow claim is answered when the lease is
 \* over by the worker's clock, and then it may be over in the database too. That needs no fault.
+\* A worker claims nothing until its attempts of a slow claim are given back (Worker::run). The break `nowait`
+\* lets it: another task of the same claim, which is not in the model, was given back first and woke it.
+\* The call for this task is then still on its way, and comes too late.
 Claim(x) ==
-  /\ w[x].pc = "idle" /\ ~held /\ attempts < Cap
+  /\ w[x].pc = "idle" \/ ("nowait" \in Break /\ w[x].pc = "slow")
+  /\ ~held /\ attempts < Cap
   /\ st = "queued" \/ (st = "leased" /\ expired)
   /\ st' = "leased" /\ attempts' = attempts + 1
   /\ late' = {[r EXCEPT !.cur = FALSE] : r \in late}
@@ -81,7 +85,7 @@ Claim(x) ==
               THEN [pc |-> pc, a |-> attempts + 1, cur |-> TRUE]
               ELSE [w[y] EXCEPT !.cur = FALSE]]
   \* Only counted where it is needed, as it makes more states.
-  /\ passed' = IF ~Faults /\ \E y \in Workers : w[y].pc = "slow" /\ w[y].cur THEN passed + 1 ELSE passed
+  /\ passed' = IF ~Faults /\ \E y \in Workers \ {x} : w[y].pc = "slow" /\ w[y].cur THEN passed + 1 ELSE passed
   /\ UNCHANGED <<held, starts, results, bad>>
 
 Become(x, pc) == w' = [w EXCEPT ![x] = IF pc = "idle" THEN Idle ELSE [@ EXCEPT !.pc = pc]]
@@ -91,7 +95,7 @@ Become(x, pc) == w' = [w EXCEPT ![x] = IF pc = "idle" THEN Idle ELSE [@ EXCEPT !
 CannotRead(x) == /\ w[x].pc = "start" /\ (x \in Old \/ Faults) /\ Become(x, "unread")
                  /\ UNCHANGED <<row, late, starts, results, bad>>
 \* Then one call, not repeated after an error, and no renewal beside it. The same after a slow claim,
-\* before hold has sent any renewal. The break `slowdrop` only drops the task then, as it was before.
+\* before hold has sent any renewal (Worker::give_back). The break `slowdrop` only drops the task then, as it was before.
 Unread(x) ==
   /\ w[x].pc \in {"unread", "slow"} /\ UNCHANGED starts
   /\ "slowdrop" \in Break => w[x].pc = "unread"

@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `6f32d40e09bd48dc122b7f548ffe7bc070c4ebe8`, with the change to `Worker::process` that came together with this line.
+The models match commit `6f32d40e09bd48dc122b7f548ffe7bc070c4ebe8`, with the changes to `Worker::run` and `Worker::start` that came together with this line.
 
 ## Run them
 
@@ -64,7 +64,7 @@ The `view-` configs use `VIEW View`, which merges states that differ only in wha
 
 ### `attempts.tla`: attempt numbers that are used again
 
-One task and the lease checks of its statements. A worker that cannot read a command, or the state of its instance, gives its attempt back (`AttemptUse::Unused`), so the next claim gets the same number. Until it has read the state, it renews the lease. A worker whose claim took longer than the lease gives its attempt back too, before it sends any renewal. Statements can reach the database after their caller gave up.
+One task and the lease checks of its statements. A worker that cannot read a command, or the state of its instance, gives its attempt back (`AttemptUse::Unused`), so the next claim gets the same number. Until it has read the state, it renews the lease. A worker whose claim took longer than the lease gives its attempt back too, before it sends any renewal, and claims nothing until then. Statements can reach the database after their caller gave up.
 
 | Property | Meaning |
 |---|---|
@@ -73,7 +73,7 @@ One task and the lease checks of its statements. A worker that cannot read a com
 | `OnlyStartsCount` | an attempt that never started is not counted, unless another worker took the task over from a slow claim before it was given back: only for `attempts-count`, which has no faults |
 | `StaleBelow` | why it holds: an earlier holder that can still send a statement, or has one on its way that is no renewal, never has the number of a newer lease |
 
-It holds because the call that gives an attempt back is the last one of its holder and is never repeated. The break `tryagain` repeats it, and a command with one attempt then starts twice. The break `slowdrop` only drops the task after a slow claim, as the worker did before, and the attempt counts. Bounds: 2 workers that can never read the command or the state and 2 that can, unless the storage fails (`attempts-large`: 3), attempt numbers up to 3, 4 or 5, and at most 2 late statements at once (`attempts-large`: 1). Faults and stops have no limit, except in `attempts-count`, which has none of them.
+It holds because the call that gives an attempt back is the last one of its holder and is never repeated. The break `tryagain` repeats it, and a command with one attempt then starts twice. The break `slowdrop` only drops the task after a slow claim, as the worker did before, and the attempt counts. In the break `nowait`, a single worker does not wait until its attempts are given back, and takes over its own task. What makes it claim then is another task of the same claim, which the model leaves out, as it has one task: `slow_claim.rs` tests several. Bounds: 2 workers that can never read the command or the state and 2 that can, unless the storage fails (`attempts-large`: 3), attempt numbers up to 3, 4 or 5, and at most 2 late statements at once (`attempts-large`: 1). Faults and stops have no limit, except in `attempts-count`, which has none of them.
 
 ### `wake.tla`: how long a due task waits
 

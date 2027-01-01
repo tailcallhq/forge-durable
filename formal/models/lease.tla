@@ -54,8 +54,8 @@ Loop(left, n) == /\ IF Mode # "nodeadline" /\ left = 0
 \* claim.sql
 ClaimRuns == /\ pc = "claiming" /\ ran = "no" /\ ran' = "yes" /\ db' = L
              /\ UNCHANGED <<pc, loc, nap, due, rest, age, late, taken, over>>
-\* Worker::start gets the tasks. If the lease is over already, process gives the attempt back (attempts.tla)
-\* and hold never runs: also `dropped` here. Else process polls hold first, which begins with a sleep. Then
+\* Worker::start gets the tasks. If the lease is over already, it gives the attempts back (attempts.tla)
+\* and process never runs: also `dropped` here. Else process polls hold first, which begins with a sleep. Then
 \* it reads the state (check_state) and polls the handler. Here the handler runs at once, as after a quick
 \* read: a slow one only starts it later.
 ClaimAnswer == /\ pc = "claiming" /\ ran = "yes"
