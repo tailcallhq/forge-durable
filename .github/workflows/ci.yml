@@ -78,7 +78,7 @@ jobs:
     needs:
     - formal_changes
     if: needs.formal_changes.outputs.run == 'true'
-    name: formal ${{ matrix.part }}/8
+    name: formal ${{ matrix.part }}/4
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -90,10 +90,6 @@ jobs:
         - 2
         - 3
         - 4
-        - 5
-        - 6
-        - 7
-        - 8
       fail-fast: false
     steps:
     - name: Checkout Code
@@ -104,7 +100,7 @@ jobs:
         path: formal/.cache/tla2tools-*.jar
         key: tlc-${{ hashFiles('formal/tlc') }}
     - name: TLA+ checks
-      run: formal/check-all ${{ matrix.part }}/8
+      run: formal/check-all ${{ matrix.part }}/4
   formal:
     needs:
     - formal_changes

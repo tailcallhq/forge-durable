@@ -14,7 +14,7 @@ sudo unzip -q "$RUNNER_TEMP/ast-grep.zip" ast-grep -d /usr/local/bin
 
 /// Jobs that share the checks of `formal/check-all`, so that the longest of them
 /// takes only a few minutes.
-const FORMAL_PARTS: usize = 8;
+const FORMAL_PARTS: usize = 4;
 
 /// Says whether a pull request changes the models, the code that they follow, or
 /// this workflow. Its checkout is the merge commit, so `HEAD^1` is the base.
