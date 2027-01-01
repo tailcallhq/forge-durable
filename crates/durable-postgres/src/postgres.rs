@@ -388,6 +388,12 @@ async fn insert_tasks(
     Ok(())
 }
 
+/// 290,000 years. Timestamps of Postgres end in the year 294276, so adding much more to
+/// the current time is an error.
+const LONGEST_INTERVAL: Duration = Duration::from_secs(290_000 * 365 * 24 * 60 * 60);
+
+/// At most [`LONGEST_INTERVAL`].
 fn interval(duration: Duration) -> PgInterval {
-    PgInterval::from_microseconds(i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
+    let micros = duration.min(LONGEST_INTERVAL).as_micros();
+    PgInterval::from_microseconds(i64::try_from(micros).unwrap_or(i64::MAX))
 }

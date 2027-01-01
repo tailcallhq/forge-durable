@@ -70,6 +70,8 @@ contract! {
     claims_each_task_once_in_order
     claims_a_delayed_task_only_when_due
     a_task_is_never_due_before_its_time
+    takes_the_longest_delay
+    takes_the_longest_lease
     gives_a_task_to_another_worker_when_its_lease_ends
     renewing_extends_a_lease
     reschedules_a_task
@@ -267,15 +269,16 @@ async fn claims_each_task_once_in_order<S: Storage>(storage: &S, program: &Progr
 
 async fn claims_a_delayed_task_only_when_due<S: Storage>(storage: &S, program: &ProgramId) {
     let delay = Duration::from_millis(300);
-    let delayed = NewTask { delay, ..task("1") };
-    queue(storage, program, vec![delayed]).await;
+    let later = NewTask {
+        delay: LONG,
+        ..task("1")
+    };
+    let soon = NewTask { delay, ..task("2") };
+    queue(storage, program, vec![later, soon]).await;
 
-    assert_eq!(
-        storage.claim(program, 10, 10, LONG).await.unwrap(),
-        Vec::new()
-    );
     tokio::time::sleep(delay).await;
-    claim_one(storage, program, LONG).await;
+    let claimed = claim_one(storage, program, LONG).await;
+    assert_eq!(claimed.command.as_str(), "2");
 }
 
 /// So a schedule cannot run twice for the same time, which is always a full second.
@@ -697,4 +700,32 @@ async fn a_stop_wins_against_concurrent_work<S: Storage>(storage: &S, program: &
             assert!(release.await.unwrap());
         }
     }
+}
+
+async fn takes_the_longest_delay<S: Storage>(storage: &S, program: &ProgramId) {
+    let never = NewTask {
+        delay: Duration::MAX,
+        ..task("1")
+    };
+    queue(storage, program, vec![never, task("2")]).await;
+
+    let claimed = claim_one(storage, program, LONG).await;
+    assert_eq!(claimed.command.as_str(), "2");
+    let retried = storage.reschedule(claimed.lease(), Duration::MAX, AttemptUse::Counts);
+    assert!(retried.await.unwrap());
+    let due = storage.claim(program, 10, 10, LONG).await.unwrap();
+    assert_eq!(due, Vec::new());
+}
+
+async fn takes_the_longest_lease<S: Storage>(storage: &S, program: &ProgramId) {
+    queue(storage, program, vec![task("1")]).await;
+    let claimed = claim_one(storage, program, Duration::MAX).await;
+    let due = storage.claim(program, 10, 10, LONG).await.unwrap();
+    assert_eq!(due, Vec::new());
+
+    let renewed = storage.reschedule(claimed.lease(), Duration::MAX, AttemptUse::Continues);
+    assert!(renewed.await.unwrap());
+    let due = storage.claim(program, 10, 10, LONG).await.unwrap();
+    assert_eq!(due, Vec::new());
+    assert!(storage.finish(claimed.lease()).await.unwrap());
 }
