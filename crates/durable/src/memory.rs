@@ -163,12 +163,13 @@ impl Storage for Memory {
     async fn stop(&self, program: &ProgramId, instance: &Instance) -> Result<bool, Infallible> {
         let key = (program.clone(), instance.clone());
         let mut tables = self.tables();
-        let stored = tables.instances.get_mut(&key);
-        let Some(stored) = stored.filter(|stored| !stored.is_stopped) else {
+        let Some(stored) = tables.instances.get_mut(&key) else {
             return Ok(false);
         };
         stored.version += 1;
-        stored.is_stopped = true;
+        if mem::replace(&mut stored.is_stopped, true) {
+            return Ok(false);
+        }
         for task in tables.of_instance(program, instance) {
             task.is_held = true;
             if mem::take(&mut task.leased) {

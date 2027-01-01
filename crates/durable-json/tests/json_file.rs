@@ -119,6 +119,26 @@ async fn a_caller_that_gives_up_halfway_does_not_keep_the_lock() {
     assert!(found >= stored, "{found} of {stored}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_gives_up_before_it_has_the_lock_changes_nothing() {
+    let dir = tempdir().unwrap();
+    let store = JsonFile::new(dir.path().join("store.json"), LOCK_RETRY);
+    let (program, commit) = (program(), commit("1"));
+    store.commit(&program, commit.clone()).await.unwrap();
+    let before = store.load(&program, &commit.instance).await.unwrap();
+
+    let other_process = fs::File::create(dir.path().join("store.json.lock")).unwrap();
+    other_process.lock().unwrap();
+    let stop = store.stop(&program, &commit.instance);
+    timeout(LOCK_RETRY * 10, stop).await.unwrap_err();
+    drop(other_process);
+
+    // Long enough for many more tries to get the lock.
+    tokio::time::sleep(LOCK_RETRY * 50).await;
+    let after = store.load(&program, &commit.instance).await.unwrap();
+    assert_eq!(after, before);
+}
+
 #[test]
 fn a_shutdown_in_the_middle_of_changes_ends_and_leaves_a_readable_file() {
     for delay in 0..30 {

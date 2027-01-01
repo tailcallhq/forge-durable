@@ -45,7 +45,8 @@ LoseOps(f, T) == [o \in Slots |-> IF f[o].t \in T THEN [f[o] EXCEPT !.own = FALS
 
 \* ---- start of a transaction ----
 \* engine.rs loads the instance, without a lock, and then commits. The wait for a connection is
-\* not a step of its own: who waits for one holds no lock.
+\* not a step of its own: who waits for one holds no lock. A resume of an instance that is not stopped
+\* commits the state unchanged (`is_current`), which is a "send" without a new task here.
 Begin(o, k, i, t, own) ==
   /\ op[o].k = "none" /\ CanGet
   /\ k # "stop" => (k = "resume") = stopped[i]
@@ -59,16 +60,18 @@ JobBegins(j, k) == job[j].t # None /\ j \notin kept /\ Begin(j, k, InstOf[job[j]
 CallerBegins(x, k, i) == Begin(x, k, i, None, FALSE)
 
 \* ---- its statements ----
-\* stop_instance.sql, update_instance.sql: the first statement of both transactions.
-WantsInst(o) == op[o].pc = "inst" /\ (IF op[o].k = "stop" THEN ~stopped[op[o].i] ELSE op[o].fresh)
+\* lock_instance.sql, update_instance.sql: the first statement of both transactions. A stop also locks
+\* an instance that is stopped already, and then changes only its version (stop_instance.sql).
+WantsInst(o) == op[o].pc = "inst" /\ (op[o].k = "stop" \/ op[o].fresh)
 LockInst(o) == LET i == op[o].i IN
   /\ op[o].pc = "inst"
-  /\ \/ /\ ~WantsInst(o)                      \* stopped already, or Outcome::Conflict
+  /\ \/ /\ ~WantsInst(o)                      \* Outcome::Conflict
         /\ op' = [op EXCEPT ![o] = Idle] /\ tlock' = FreeT(o) /\ UNCHANGED ilock
      \/ /\ WantsInst(o) /\ ilock[i] = None
         /\ ilock' = [ilock EXCEPT ![i] = o]
         /\ op' = [op EXCEPT
              ![o].pc = CASE op[o].k \in {"run", "task"} /\ Break # "taskfirst" -> "task"
+                         [] op[o].k = "stop" /\ stopped[i] -> "commit"
                          [] op[o].k \in {"stop", "resume"} -> "rows"
                          [] OTHER -> "commit",
              \* hold_tasks.sql and release_tasks.sql see the rows of their own start.

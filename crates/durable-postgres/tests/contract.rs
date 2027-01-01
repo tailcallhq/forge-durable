@@ -85,6 +85,7 @@ contract! {
     an_event_of_a_running_command_needs_its_lease
     stopping_ends_leases_and_holds_tasks
     a_stop_refuses_commits_from_before_it
+    a_repeated_stop_refuses_a_resume_from_before_it
     stops_only_one_instance
     a_stop_wins_against_concurrent_work
 }
@@ -611,6 +612,24 @@ async fn a_stop_refuses_commits_from_before_it<S: Storage>(storage: &S, program:
     assert!(!state(storage, program).await.unwrap().is_stopped);
     let released = claim_one(storage, program, LONG).await;
     assert_eq!(released.command.as_str(), "1");
+}
+
+async fn a_repeated_stop_refuses_a_resume_from_before_it<S: Storage>(
+    storage: &S,
+    program: &ProgramId,
+) {
+    queue(storage, program, vec![task("1")]).await;
+    let instance = instance("org", "user", "1");
+    assert!(storage.stop(program, &instance).await.unwrap());
+    let before = state(storage, program).await.unwrap();
+
+    assert!(!storage.stop(program, &instance).await.unwrap());
+
+    let late = resume(storage, program, Some(before.version)).await;
+    assert_eq!(late, Outcome::Conflict);
+    let stopped = state(storage, program).await.unwrap();
+    assert!(stopped.is_stopped);
+    assert_eq!(stopped.state, before.state);
 }
 
 async fn stops_only_one_instance<S: Storage>(storage: &S, program: &ProgramId) {

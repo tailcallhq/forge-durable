@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `6a3f9701ebe0f507cfdf02f85b37c5cab7818727`.
+The models match commit `ade4e0bb49c374314bb0e6d72ab665f408e88e73`, with the change to `stop` and `resume` that came together with this line.
 
 ## Run them
 
@@ -110,6 +110,7 @@ All have at most one dropped transaction that holds locks, and one new task in a
 
 - A call with a single statement is one atomic step, as it never waits while it holds a lock. Renewals that hold a row for a while are modelled apart. That is an argument, not a check.
 - A lease can be taken over at any time, which allows more than the code does.
+- A `stop` of a stopped instance locks it too. A `resume` of one that is not stopped commits the state unchanged, which is a `send` without a new task here.
 - It leaves out starvation, timeouts of a lease while its renewal waits, the first commit of an instance, and the ids of `send_once`.
 
 ### `lease.tla`: the end of a lease, with a clock
@@ -157,6 +158,7 @@ If a fix makes one of them hold, change its line in `check-all` to `holds`.
 - The stores themselves, schedules, migrations, files, and stored data that cannot be read. Only `attempts.tla` has a command or state that cannot be read.
 - Handlers that block their thread, or that go on elsewhere after they are dropped, and how Tokio shares time within a task.
 - A panic in `update` or a handler, several commands from one event, and a handler that ends without an event.
+- What a `resume` does to an instance that is not stopped, in `durable.tla`: it only makes a new version, as an event does too.
 - Shutdown, and several owners. Only `locks.tla` has several instances.
 
 ## When the code changes

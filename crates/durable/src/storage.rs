@@ -34,9 +34,9 @@ pub trait Storage: Clone + Send + Sync + 'static {
         commit: Commit,
     ) -> impl Future<Output = Result<Outcome, Self::Error>> + Send;
 
-    /// Stops the instance, as a new version, and holds its tasks until a commit with
-    /// [`Cause::Resume`]: no one can claim them. Leases end, and those tasks are due now.
-    /// Returns `false` if there is no such instance or it is stopped already.
+    /// Holds the tasks of the instance until a commit with [`Cause::Resume`]: no one can
+    /// claim them. Leases end, and those tasks are due now. Returns `false` if there is no
+    /// such instance or it is stopped already, but a repeat makes a new version too.
     fn stop(
         &self,
         program: &ProgramId,
