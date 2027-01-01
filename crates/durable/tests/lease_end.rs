@@ -1,5 +1,5 @@
 //! A worker that cannot renew a lease drops its handler once the lease ends, as another
-//! worker takes the task over from then on. On a paused clock.
+//! worker takes the task over from then on. Until then, it tries again. On a paused clock.
 
 use std::convert::Infallible;
 use std::future::pending;
@@ -49,11 +49,13 @@ impl Program for Job {
     }
 }
 
-/// A `Memory` that cannot be reached from 5 s to 31 s, except to stop an instance.
+/// A `Memory` that cannot be reached for a while from 5 s on, except to stop an instance.
 #[derive(Clone)]
 struct Flaky {
     memory: Memory,
     begun: Instant,
+    /// The second from which it can be reached again.
+    back_at: u64,
     /// How long each call takes to fail.
     error_after: Duration,
     /// How long the answer to a claim takes, once the tasks are claimed.
@@ -62,7 +64,7 @@ struct Flaky {
 
 impl Flaky {
     async fn reach(&self) -> io::Result<&Memory> {
-        if (5..31).contains(&self.begun.elapsed().as_secs()) {
+        if (5..self.back_at).contains(&self.begun.elapsed().as_secs()) {
             sleep(self.error_after).await;
             return Err(io::Error::other("timeout"));
         }
@@ -168,6 +170,7 @@ fn instance(id: &str) -> Instance {
 /// the data, has no trouble, and looks for tasks from 1.5 s on.
 struct Setup {
     max_attempts: u32,
+    back_at: u64,
     error_after: Duration,
     claim_answer: Duration,
     stops_another: bool,
@@ -177,6 +180,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             max_attempts: 5,
+            back_at: 31,
             error_after: Duration::ZERO,
             claim_answer: Duration::ZERO,
             stops_another: false,
@@ -195,6 +199,7 @@ impl Setup {
         let flaky = Flaky {
             memory,
             begun,
+            back_at: self.back_at,
             error_after: self.error_after,
             claim_answer: self.claim_answer,
         };
@@ -285,4 +290,45 @@ async fn a_command_does_not_start_if_its_lease_ended_during_the_claim() {
     let (log, _) = setup.execute().await;
 
     assert_eq!(log, ["B starts at 30s"]);
+}
+
+/// The renewal at 10 s fails at 22 s, which leaves 8 s for another one.
+#[tokio::test(start_paused = true)]
+async fn a_command_goes_on_if_a_slow_failed_renewal_leaves_time_for_another() {
+    let setup = Setup {
+        back_at: 20,
+        error_after: Duration::from_secs(12),
+        ..Setup::default()
+    };
+
+    let (log, _) = setup.execute().await;
+
+    assert_eq!(log, ["A starts at 0s"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_goes_on_if_a_slow_claim_leaves_time_for_a_renewal() {
+    let setup = Setup {
+        back_at: 0,
+        claim_answer: Duration::from_secs(21),
+        ..Setup::default()
+    };
+
+    let (log, _) = setup.execute().await;
+
+    assert_eq!(log, ["A starts at 21s"]);
+}
+
+/// The one at 6 s, after the stop, fails too. Those at 14 s and 22 s are still to come.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_after_a_stop_is_an_extra_one() {
+    let setup = Setup {
+        back_at: 20,
+        stops_another: true,
+        ..Setup::default()
+    };
+
+    let (log, _) = setup.execute().await;
+
+    assert_eq!(log, ["A starts at 0s"]);
 }

@@ -137,6 +137,7 @@ check lease lease-break-nodeadline NoOverlap
 check lease lease-break-nodeadline-stop NoOverlap
 check lease lease-break-notimeout NoOverrun
 check lease lease-break-fromanswer LocalIsSafe
+check lease lease-break-fullpart RenewsInTime
 # Must fail, to show that a lease does end during a sleep.
 check lease lease-reach NeverEndsAsleep
 
