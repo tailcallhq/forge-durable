@@ -30,7 +30,8 @@ impl Postgres {
     }
 
     /// Applies pending migrations and returns their names. Safe to run more than
-    /// once, also concurrently. Needs Tokio's multi-thread runtime.
+    /// once, also concurrently. Needs Tokio's multi-thread runtime. While it runs, it uses
+    /// one of the [`Limits::max_connections`].
     pub async fn migrate(&self) -> Result<Vec<String>, Error> {
         self.database.migrate().await
     }
