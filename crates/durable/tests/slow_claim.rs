@@ -494,7 +494,8 @@ async fn the_attempts_of_all_tasks_count_if_none_can_be_given_back() {
         warnings.sort();
 
         let (starts, state) = (["A starts attempt 2"; 3], ["start", "done"].repeat(3));
-        let counts = format!("an attempt counts although its command did not start, as {reason}");
+        let counts =
+            format!("an attempt may count although its command did not start, as {reason}");
         let expected = [[counts.as_str(); 3], [NOT_STARTED; 3]].concat();
         assert_eq!(actual, Report::new(&starts, &state, 3));
         assert_eq!(warnings, owned(&expected));

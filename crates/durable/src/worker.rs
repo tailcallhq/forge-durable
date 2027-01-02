@@ -451,12 +451,12 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 %task,
                 attempt,
                 ?error,
-                "an attempt counts although its command did not start, as giving it back failed",
+                "an attempt may count although its command did not start, as giving it back failed",
             ),
             Err(_) => tracing::warn!(
                 %task,
                 attempt,
-                "an attempt counts although its command did not start, as giving it back took too long",
+                "an attempt may count although its command did not start, as giving it back took too long",
             ),
         }
     }
