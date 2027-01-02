@@ -32,7 +32,7 @@ impl JsonFile {
 
     async fn update<T: Send + 'static>(
         &self,
-        change: impl FnOnce(&mut Tables) -> Result<T, Error> + Send + 'static,
+        change: impl FnOnce(&Path, &mut Tables) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         // Every path to the file must lead to the same lock.
         let path = file::follow_links(&self.path).await?;
@@ -72,13 +72,20 @@ impl Storage for JsonFile {
 
     async fn commit(&self, program: &ProgramId, commit: Commit) -> Result<Outcome, Error> {
         let program = program.clone();
-        self.update(move |tables| tables.commit(&program, commit))
-            .await
+        self.update(move |path, tables| {
+            let outcome = tables.commit(&program, commit)?;
+            // The try that stored the event may have failed or crashed before its sync.
+            if outcome == Outcome::Ignored {
+                file::sync_rename(path)?;
+            }
+            Ok(outcome)
+        })
+        .await
     }
 
     async fn stop(&self, program: &ProgramId, instance: &Instance) -> Result<bool, Error> {
         let (program, instance) = (program.clone(), instance.clone());
-        self.update(move |tables| Ok(tables.stop(&program, &instance)))
+        self.update(move |_, tables| Ok(tables.stop(&program, &instance)))
             .await
     }
 
@@ -90,7 +97,7 @@ impl Storage for JsonFile {
         lease: Duration,
     ) -> Result<Vec<ClaimedTask>, Error> {
         let program = program.clone();
-        self.update(move |tables| tables.claim(&program, limit, max_leftovers, lease))
+        self.update(move |_, tables| tables.claim(&program, limit, max_leftovers, lease))
             .await
     }
 
@@ -100,11 +107,11 @@ impl Storage for JsonFile {
         delay: Duration,
         attempt: AttemptUse,
     ) -> Result<bool, Error> {
-        self.update(move |tables| Ok(tables.reschedule(lease, delay, attempt)))
+        self.update(move |_, tables| Ok(tables.reschedule(lease, delay, attempt)))
             .await
     }
 
     async fn finish(&self, lease: Lease) -> Result<bool, Error> {
-        self.update(move |tables| Ok(tables.finish(lease))).await
+        self.update(move |_, tables| Ok(tables.finish(lease))).await
     }
 }
