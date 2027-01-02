@@ -144,6 +144,14 @@ check lease lease-break-spread RenewsInTime
 # Must fail, to show that a lease does end during a sleep.
 check lease lease-reach NeverEndsAsleep
 
+check pool pool-max holds
+check pool pool-max2 holds
+check pool pool-fresh holds
+check pool pool-fresh-short holds
+check pool pool-break-leak AtMostMax
+# A known counterexample of the code as it is: see README.md.
+check pool pool-lease KeepsLease
+
 check cancel cancel holds
 check cancel cancel-live holds
 check cancel cancel-nodrop holds
