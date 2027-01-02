@@ -68,6 +68,8 @@ Set `connection_timeout` to `operation_timeout` or less. An attempt to connect g
 
 Everything it stores is in the Postgres schema `durable`: the tables `instances`, `events` and `tasks`, and the list of its applied migrations. So it can share a database with your own tables and migrations.
 
+Its connections always use the isolation level `read committed`, also if the database or its user has a stricter default. Your own connections keep that default.
+
 `Postgres::migrate` creates and updates all of this. Run it before a new release starts. The first run creates the schema, so its user needs the `CREATE` privilege on the database. While it runs, it uses one of the `max_connections`. If there is only one, other calls of the same `Postgres` and its clones wait for it, and can fail with `Timeout`.
 
 ## Use it with a JSON file

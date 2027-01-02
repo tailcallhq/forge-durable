@@ -227,7 +227,7 @@ If a fix makes one of them hold, change its line in `check-all` to `holds`.
 ## What is left out
 
 - Real lengths of backoff and delays, and clocks that differ. Only `lease.tla` and `wake.tla` count time.
-- The inside of a call of `Storage`, except for what `locks.tla` has. Isolation levels other than the default of Postgres, and locks that are not on rows.
+- The inside of a call of `Storage`, except for what `locks.tla` has. Isolation levels other than `read committed`, which `durable-postgres` sets for its connections, and locks that are not on rows.
 - The stores themselves, schedules, migrations, files, and stored data that cannot be read. Only `attempts.tla` has a command or state that cannot be read.
 - Handlers that block their thread, or that go on elsewhere after they are dropped, and how Tokio shares time within a task.
 - A panic in `update` or a handler, several commands from one event, and a handler that ends without an event. Only `events.tla` has the last one, and only that one and `fair.tla` have a panic of a handler.
