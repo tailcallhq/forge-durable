@@ -144,6 +144,14 @@ check lease lease-break-spread RenewsInTime
 # Must fail, to show that a lease does end during a sleep.
 check lease lease-reach NeverEndsAsleep
 
+check pool pool-max holds
+check pool pool-max2 holds
+check pool pool-fresh holds
+check pool pool-fresh-short holds
+check pool pool-break-leak AtMostMax
+# A known counterexample of the code as it is: see README.md.
+check pool pool-lease KeepsLease
+
 check cancel cancel holds
 check cancel cancel-live holds
 check cancel cancel-nodrop holds
@@ -184,6 +192,41 @@ check fair fair-break-starve NoStarvation
 # A known counterexample of the code as it is: see README.md.
 check fair fair-overtaken NotOvertaken
 
+check deploy deploy-nofault holds
+check deploy deploy-strict holds
+check deploy deploy-samefields holds
+check deploy deploy-break-version EffectsStay
+check deploy deploy-break-giveback NoBlindFailure
+# Known counterexamples of the code as it is: see README.md.
+check deploy deploy-newfield EffectsStay
+check deploy deploy-giveback NoBlindFailure
+
+check options options holds
+check options options-reverse holds
+check options options-same holds
+check options options-late-longer holds
+check options options-break-fromanswer NoOverlap
+check options options-break-again StartLimit
+# Known counterexamples of the code as it is: see README.md.
+check options options-late NoOverlap
+check options options-reason ReasonIsTrue
+
+check jsonfile jsonfile holds
+check jsonfile jsonfile-three holds
+check jsonfile jsonfile-power holds
+check jsonfile jsonfile-syncs holds
+check jsonfile jsonfile-break-readearly OkStays
+check jsonfile jsonfile-break-inplace Whole
+check jsonfile jsonfile-break-nosync Whole
+check jsonfile jsonfile-break-droplock OkStays
+check jsonfile jsonfile-break-latewait NoLate
+# Must fail, to show that this wait happens.
+check jsonfile jsonfile-reach NeverWaitsForDropped
+# Must fail, to show why jsonfile-move leaves out OkStays.
+check jsonfile jsonfile-moved OkStays
+# A known counterexample of the code as it is: see README.md.
+check jsonfile jsonfile-unsynced OkStays
+
 if [ "${1:-}" != quick ]; then
   compare_views
   check durable view-two holds
@@ -198,6 +241,7 @@ if [ "${1:-}" != quick ]; then
   check locks locks-insts2 holds
   check cancel cancel-dropped2 holds
   check events events-more holds
+  check jsonfile jsonfile-move holds
 fi
 echo "part $part of $parts: ran $ran of $seen checks"
 [ $ran -gt 0 ] || bad=1

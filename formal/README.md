@@ -4,7 +4,7 @@ Models in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) of how engines 
 
 **These are bounded checks of models, not proofs of the Rust code.** A check that passes says that the design, as modelled, has no counterexample of that size. It says nothing about larger sizes, about what the model leaves out, or about a place where the model and the code differ.
 
-The models match commit `6f32d40e09bd48dc122b7f548ffe7bc070c4ebe8`, with the changes to `Worker::run` and `Worker::start` that came together with this line.
+The models match commit `8553fbef92c8a6024732bc1abbe43d4ad6c51a05`.
 
 ## Run them
 
@@ -28,7 +28,7 @@ It fails if a check does not end as `check-all` expects: a property breaks, a ch
 
 ## What is modelled
 
-One call of `Storage` is one atomic step in `durable.tla`, `attempts.tla`, `wake.tla`, `events.tla` and `fair.tla`. `locks.tla` and `cancel.tla` look inside the calls of Postgres. In `lease.tla`, a call takes time, and its statement runs at one moment of it.
+One call of `Storage` is one atomic step in `durable.tla`, `attempts.tla`, `wake.tla`, `events.tla`, `fair.tla` and `deploy.tla`. `locks.tla` and `cancel.tla` look inside the calls of Postgres. In `lease.tla` and `options.tla`, a call takes time, and its statement runs at one moment of it. In `pool.tla`, only getting a connection takes time. `jsonfile.tla` looks inside a change of the JSON file.
 
 ### `durable.tla`: the tasks of one instance
 
@@ -134,6 +134,22 @@ All have at most one dropped transaction that holds locks, and one new task in a
 
 It has one command and one other claimer, clocks that run at the same speed, and a worker that reacts to a timer at once. At most one renewal that the worker gave up on can still reach the database. It leaves out a stop or resume of this instance, and what happens once the handler has ended.
 
+### `pool.tla`: the connection pool after a silent cut, with a clock
+
+`Database::run` and `connect`, `timeout_get` of deadpool, `hold` and the claims of one worker. At the start, the network has dropped every idle connection without closing it, as a firewall can do, and new connections work at once. Times are countdowns, so the length of a run has no limit.
+
+| Property | Meaning |
+|---|---|
+| `AtMostMax` | there are never more connections than `max_connections`, also if callers give up while their connection is still being opened or checked |
+| `KeepsLease` | no running command loses its lease: see the known counterexamples |
+
+| Config | Bounds |
+|---|---|
+| `pool-max`, `pool-max2` | `AtMostMax` only: 2 running commands, 10 connections, or 2 with a `connection_timeout` of 2 ticks |
+| `pool-fresh`, `pool-fresh-short` | both properties for a changed pool, in which a connection that does not answer also drops all the idle ones: 2 running commands, 20 connections, and a `connection_timeout` of 4 or 2 ticks |
+
+All have a lease of 12 ticks, a renewal every 4, an `operation_timeout` of 4, a `poll_interval` of 1, and a `connection_timeout` of 4 unless noted. The cut comes at any moment between two renewals and two claims, and all connections are idle then. A query on a working connection takes no time, and neither does a new connection. It leaves out a second cut, one in the middle of a query, results and events that are stored, and other users of the pool.
+
 ### `cancel.tla`: callers that give up halfway
 
 `send_once`, the result of a command, `stop` and `resume` on Postgres, each as its statements and a `COMMIT`, and as often as needed. A call can be dropped or time out at any point. Its connection is then closed: Postgres rolls the transaction back, or completes a `COMMIT` that was already sent. The instance may not exist yet.
@@ -206,29 +222,95 @@ The tasks of several instances that share the slots of a few workers: `claim`, r
 
 A run, and the number of tasks sent in it, has no limit. There is no clock, so a handler may take longer than the wait between two takeovers. It assumes that handlers end and that a worker with a free slot looks at some point, which `wake.tla` checks. It leaves out stops, resumes, storage errors, commands that cannot be read, and a worker that crashes while it stores `Failure::Interrupted`: that does not count as an attempt, so such crashes have no limit.
 
+### `deploy.tla`: an old and a new release beside each other
+
+`Engine::apply` and `Worker::process` of two releases that share one instance with one task, as during a deploy. The new release can have a new field in the state, and a command that the old one cannot read. serde ignores a field that a type does not know, unless the type has `deny_unknown_fields`, so there are two kinds of old release: one that reads a newer state without the new field, and one that refuses it.
+
+| Property | Meaning |
+|---|---|
+| `EffectsStay` | what an applied event put into the state is still there: see the known counterexamples |
+| `NoBlindFailure` | a command that no release has started is not reported as `Failure::Interrupted`: see the known counterexamples |
+| `StartLimit`, `ResultOnce` | as `AttemptLimit` and `ResultOnce` above |
+
+| Config | Bounds |
+|---|---|
+| `deploy-nofault` | all four properties: an old release that refuses the new field, 1 attempt, no faults |
+| `deploy-strict` | all but `NoBlindFailure`: the same with 2 attempts and 2 faults |
+| `deploy-samefields` | all but `NoBlindFailure`: no new field, 2 attempts, 2 faults |
+
+All have 2 senders of each release with one event each, 1 old and 2 new workers, and a command that only the new release can read. A fault is a crash of a worker, or a failure of the one call that gives an attempt back. A crash can use up the attempts of a command that never started, so `NoBlindFailure` is only checked without crashes. A lease ends only once its holder is gone, which `lease.tla` checks. It leaves out stops, events of a running command, lost answers of a commit, whether the command ends at some point, and releases that change the type of a field instead of adding one.
+
+### `options.tla`: workers with different options, with a clock
+
+`Worker::start`, `process`, `hold`, `finish` and `give_back` of two workers whose `lease` and `max_attempts` differ, as while a deploy changes them, next to the row of one command. Times are countdowns, so the length of a run and the number of renewals, errors and crashes have no limit.
+
+| Property | Meaning |
+|---|---|
+| `NoOverlap` | while a handler runs, no other worker has claimed its command, and the command has not ended: with very late renewals, see the known counterexamples |
+| `LocalIsSafe` | as in `lease.tla` |
+| `StartLimit` | a command starts no more often than the greatest `max_attempts` of the workers |
+| `EndOnce` | the last events of a command are stored at most once |
+| `ReasonIsTrue` | a command is not reported as `Failure::Interrupted` if its last attempt reported an error: with different `max_attempts`, see the known counterexamples |
+
+| Config | Bounds |
+|---|---|
+| `options`, `options-reverse` | all but `ReasonIsTrue`: leases of 6 and 3 ticks with 1 and 2 attempts, or with 2 and 1, and renewals that are late by at most 3 ticks |
+| `options-same` | all five: equal leases of 4 ticks, 2 attempts for both, and renewals that are late by up to 5 ticks |
+| `options-late-longer` | all but `ReasonIsTrue`, for a changed version in which a renewal never moves the end of a lease to an earlier time: leases of 6 and 3 ticks, 1 attempt, renewals that are late by up to 5 ticks |
+
+All have a statement that runs up to 3 ticks after it was sent and an answer up to 3 ticks after that, an `unreadable_delay` of 3, a backoff of 1, and attempt numbers up to 4. At most one renewal that the worker gave up on is on its way at a time. `hold` can renew at any moment, which allows more than the code does: `lease.tla` has when it really does. It assumes clocks that run at the same speed, and a worker that reacts to a timer at once. It leaves out stops, events of a running command, a third worker, and whether the command ends at some point.
+
+### `jsonfile.tla`: a change of the JSON file
+
+`follow_links`, `lock`, `update_locked` and `replace` in `file.rs` of `durable-json`, and `JsonFile::update`, one system call after the other. A change adds an id, as `send_once` does, and writes nothing if the id is there already. Any call can fail, a caller can give up, a process can be killed, and the power can fail. Until the directory is synced, a power failure can leave the old file or the new one.
+
+| Property | Meaning |
+|---|---|
+| `OkStays` | a change that its caller was told about is in the file: with power failures, see the known counterexamples |
+| `Whole` | no one sees, and no power failure leaves, a part of a file |
+| `OneWriter` | only the holder of the lock reads, writes and renames for a change |
+| `NoLate` | a change whose caller gave up does not go on once a later call for the same file has returned |
+
+| Config | Bounds |
+|---|---|
+| `jsonfile`, `jsonfile-three` | all four properties, without power failures: 2 or 3 callers, 2 ids |
+| `jsonfile-power` | all but `OkStays`: 2 callers, 2 ids, with power failures |
+| `jsonfile-syncs` | all four, with power failures, for a changed version that syncs the directory also when it writes nothing |
+| `jsonfile-move` | all but `OkStays`: 2 callers, 2 ids, no power failures, and once someone copies the file and points the link at the copy |
+
+At most 2 changes at a time go on after their caller gave up, in `jsonfile-move` 1. A run, and the number of calls and faults in it, has no limit. `jsonfile-moved` must fail: it shows why `jsonfile-move` leaves out `OkStays`. A change that is under way while the link is moved can end in the old file. No test against the library has tried that, and the documentation does not promise anything else. It leaves out loads, tasks and versions, the first change of a missing file, hard links, network drives, and a sync that reports success without having done its work. Finding the end of a link is one step.
+
+CI does not run the checks for a pull request that changes only `durable-json`: run `formal/check-all` yourself then.
+
 ## Broken on purpose
 
-A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `lease-break-fullpart` is `hold` as it was when it always slept the same time: after a slow call, it slept past the end of the lease without another renewal. `lease-break-spread` is the one after that, which sent `lease_renewals` renewals and no more: after slow errors, the last one came so early that the rest of the lease went unused. `cancel-break-stopearly` and `cancel-break-resumeearly` are `stop` and `resume` as they were before they waited for a call that gave up: each could return `false`, and then the `COMMIT` of the earlier one took effect. In `cancel-break-stopversion`, `stop` keeps the version of the instance, so a call that loaded the state before it is still applied after it. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
+A check that cannot fail is worth nothing. So each `break-` config takes one safeguard out of the model, such as the check of the lease in a commit, and `check-all` expects the counterexample. `wake-reach` must fail too: it shows that a wait as long as the bound of `PollBound` is reached. `locks-reach-row` and `locks-reach-dropped` show that a stop or resume waits for the row of a task, and a caller for a dropped transaction. `lease-reach` shows that a lease does end while `hold` sleeps. `lease-break-nodeadline` and `lease-break-nodeadline-stop` are `hold` as it was before it noticed that: the command starts again while its handler runs, after a slow error, or after quick ones if a stop of another instance wakes `hold` in between. `lease-break-fullpart` is `hold` as it was when it always slept the same time: after a slow call, it slept past the end of the lease without another renewal. `lease-break-spread` is the one after that, which sent `lease_renewals` renewals and no more: after slow errors, the last one came so early that the rest of the lease went unused. In `pool-break-leak`, a caller that gives up frees its place while its task still connects. `cancel-break-stopearly` and `cancel-break-resumeearly` are `stop` and `resume` as they were before they waited for a call that gave up: each could return `false`, and then the `COMMIT` of the earlier one took effect. In `cancel-break-stopversion`, `stop` keeps the version of the instance, so a call that loaded the state before it is still applied after it. In `deploy-break-version`, a commit does not check the version of the state that it loaded, and in `deploy-break-giveback`, an attempt that is given back counts. In `options-break-fromanswer`, the worker counts its lease from the answer of a call instead of from before it, and in `options-break-again`, the call that gives an attempt back is repeated. In the `jsonfile-break-` configs, a change reads the file before it has the lock (`readearly`), writes the file in place (`inplace`), does not sync the new file before the rename (`nosync`), frees its lock when its caller gives up (`droplock`), or goes on waiting for the lock then (`latewait`). `jsonfile-reach` shows that a call waits for a change whose caller gave up. `cancel-reach` shows that a call waits for a dropped transaction, and `events-reach` that a command can start after `shutdown` is complete, if its claim was already under way.
 
 ## Known counterexamples
 
-Three stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
+Nine stronger properties do **not** hold for the code as it is. `check-all` expects them to fail, and tests against the library showed the same behaviour.
 
 - **`MidOnce` (`mid-once.cfg`): an event that a running command dispatched can be applied twice within one attempt.** The commit is stored but its answer is lost, so the worker commits the event again. Without a fault it holds (`mid-no-fault.cfg`). `events-repeat.cfg` shows the same. The last events of a command are not affected.
 - **`NoStartWhileStopped` (`no-start.cfg`): a command can start after `Engine::stop` has returned.** A worker claims the task, the instance is stopped, and then the handler starts. Nothing that it dispatches is applied, but its side effects happen until the worker notices the stop.
 - **`NotOvertaken` (`fair-overtaken.cfg`): a task waits for leftovers that became due after it.** A claim takes a leftover first, whenever the pace allows one. If handlers take longer than that wait and all slots are in use, each slot that gets free can go to a leftover. The wait ends, as attempts are limited. With attempts that do not count, it may never end (`fair-break-starve.cfg`).
+- **`KeepsLease` (`pool-lease.cfg`): a running command can lose its lease after a silent cut, although new connections work.** The pool checks its idle connections one after another, and waits up to `connection_timeout` for each. With 5 of them, 1 command and a worker that looks for tasks, the lease ends before a renewal gets through. It holds if the first one that does not answer makes the pool drop the other idle ones too (`pool-fresh.cfg`).
+- **`EffectsStay` (`deploy-newfield.cfg`): an old release erases the new field of a state.** It reads the state, ignores the field that it does not know, and writes the whole state back without it. This needs no fault, only an event or a result that the old release applies during the deploy. It holds if the old release refuses such a state (`deploy-strict.cfg`), but then it cannot apply events to that instance either.
+- **`NoBlindFailure` (`deploy-giveback.cfg`): a command that no release has started can be reported as interrupted.** The old release claims it, cannot read it, and the one call that gives the attempt back fails. The attempt then counts. With a single attempt, the next claim finds none left. That call must not be repeated: see `attempts.tla`.
+- **`OkStays` with power failures (`jsonfile-unsynced.cfg`): an event that `send_once` confirmed can be lost.** An earlier try ends right after the rename, as its process is killed or its sync of the directory fails. The next try finds the event in the file, writes nothing, and returns `Ok` without a sync. Then the power fails, and the old file is back. The test recorded what the library had synced; it did not cut the power. It holds if such a try syncs the directory too (`jsonfile-syncs.cfg`).
+- **`NoOverlap` with different leases (`options-late.cfg`): a late renewal can cost a healthy worker its lease.** A worker with a short `lease` gives an attempt back, and a renewal that it had given up on is still on its way. A worker with a longer `lease` claims the command and gets the same attempt number. Then the renewal arrives and moves the end of that lease to an earlier time, so another worker can claim the command while its handler runs. The renewal has to be on its way for longer than `unreadable_delay`. With equal leases it holds (`options-same.cfg`), and also if a renewal never moves the end of a lease to an earlier time (`options-late-longer.cfg`).
+- **`ReasonIsTrue` with different `max_attempts` (`options-reason.cfg`): a command that failed with an error can be reported as interrupted.** A worker that allows more attempts queues a retry after an error. One that allows fewer claims it, finds no attempt left, and reports `Failure::Interrupted`, without the error.
 
-A fourth one is about a single late statement, and a test of the lease check in the stores showed it too:
+A tenth one is about a single late statement, and a test of the lease check in the stores showed it too:
 
-- **`NoLateRenewal` (`attempts-late-renewal.cfg`): a late renewal of an earlier holder can renew the lease of a later one.** A worker drops its renewal and gives the attempt back, the next claim gets the same number, and only then the renewal reaches the database. It sets the end of the lease to one `lease` of the earlier holder from then on, and changes nothing else. The renewal would have to be on its way for longer than `unreadable_delay`, 60 seconds by default. An attempt that is given back after a slow claim cannot cause it, as no renewal was sent before.
+- **`NoLateRenewal` (`attempts-late-renewal.cfg`): a late renewal of an earlier holder can renew the lease of a later one.** A worker drops its renewal and gives the attempt back, the next claim gets the same number, and only then the renewal reaches the database. It sets the end of the lease to one `lease` of the earlier holder from then on, and changes nothing else. That does no harm if all workers have the same `lease`; if not, see `NoOverlap` above. The renewal would have to be on its way for longer than `unreadable_delay`, 60 seconds by default. An attempt that is given back after a slow claim cannot cause it, as no renewal was sent before.
 
 If a fix makes one of them hold, change its line in `check-all` to `holds`.
 
 ## What is left out
 
-- Real lengths of backoff and delays, and clocks that differ. Only `lease.tla` and `wake.tla` count time.
+- Real lengths of backoff and delays, and clocks that differ. Only `lease.tla`, `options.tla`, `wake.tla` and `pool.tla` count time.
 - The inside of a call of `Storage`, except for what `locks.tla` has. Isolation levels other than `read committed`, which `durable-postgres` sets for its connections, and locks that are not on rows.
-- The stores themselves, schedules, migrations, files, and stored data that cannot be read. Only `attempts.tla` has a command or state that cannot be read.
+- The stores themselves, except for how `jsonfile.tla` replaces the JSON file, schedules, migrations, and stored data that cannot be read. Only `attempts.tla`, `deploy.tla` and `options.tla` have a command or state that cannot be read.
 - Handlers that block their thread, or that go on elsewhere after they are dropped, and how Tokio shares time within a task.
 - A panic in `update` or a handler, several commands from one event, and a handler that ends without an event. Only `events.tla` has the last one, and only that one and `fair.tla` have a panic of a handler.
 - What a `resume` does to an instance that is not stopped, in `durable.tla`: it only makes a new version, as an event does too.
