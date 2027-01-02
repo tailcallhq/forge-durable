@@ -39,6 +39,8 @@ Nothing removes instances or the event ids of `send_once` yet. A worker reports 
 
 A worker renews a lease `lease_renewals` times before it ends, at even distances: with the default options, 10 and 20 seconds into a lease of 30. If a renewal fails, the next one comes after the same wait. Once no more than one such wait is left of the lease, it tries again after half of what is left, up to three times: if calls fail at once, at 25, 27.5 and 28.75 seconds. It does the same after a slow claim, and always tries at least once. Once the lease ends, it drops the command.
 
+If a claim takes longer than the whole lease, the worker does not start the command, and logs a warning. It gives the attempt back, so this uses up none, and claims nothing else until then. The attempt only counts if another worker has taken the task over by then, or if the instance was stopped meanwhile, also if it was resumed again. It may count if the call that gives it back fails or takes longer than `store_timeout`, as the storage may have carried it out anyway. A second warning then says so. While every claim is this slow, the command waits and the program is not told, so watch for the warning and set a longer `lease`.
+
 So a call of the storage must fail well before the lease ends, or there is no time to try again. Limit a call, such as with `operation_timeout` of Postgres, to `lease / (lease_renewals + 1)` or less: 10 seconds with the default options. Keep `lease_renewals` at 2 or more, as with 1 a call that takes this long leaves no time for a second try. A shorter limit leaves more time for the next tries, and a longer `lease` survives a longer outage, but then another worker also takes over later after a crash.
 
 ## Stop and resume
@@ -63,9 +65,11 @@ Both return `false` if there was nothing to do, so repeat them after an error. I
 
 `Postgres` has a connection pool of its own, with the limits that you pass, so a busy worker cannot use up the connections of the rest of your application. The tests run on the latest Postgres. There is no TLS to Postgres: a URL with `sslmode=require` fails to connect.
 
+Set `connection_timeout` to `operation_timeout` or less. An attempt to connect goes on after its operation has timed out, and keeps its place among the `max_connections`. If Postgres or the network leaves such attempts without an answer, their places become free only after `connection_timeout`, so a longer one delays the recovery.
+
 Everything it stores is in the Postgres schema `durable`: the tables `instances`, `events` and `tasks`, and the list of its applied migrations. So it can share a database with your own tables and migrations.
 
-`Postgres::migrate` creates and updates all of this. Run it before a new release starts. The first run creates the schema, so its user needs the `CREATE` privilege on the database.
+`Postgres::migrate` creates and updates all of this. Run it before a new release starts. The first run creates the schema, so its user needs the `CREATE` privilege on the database. While it runs, it uses one of the `max_connections`. If there is only one, other calls of the same `Postgres` and its clones wait for it, and can fail with `Timeout`.
 
 ## Use it with a JSON file
 
