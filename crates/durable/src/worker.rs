@@ -64,6 +64,7 @@ pub struct WorkerOptions {
     pub max_event_batch: NonZeroUsize,
     /// How long it tries to store the result of a task, or to read the state before it
     /// starts one. If it cannot renew the lease meanwhile, another worker may take over.
+    /// Also the longest wait until attempts are given back after a slow claim.
     #[builder(default = Duration::from_secs(30))]
     pub store_timeout: Duration,
     /// The wait before it tries again to store a result or to read the state.
@@ -104,6 +105,8 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = pin!(shutdown);
         let mut running = JoinSet::new();
+        // Attempts of a claim that took longer than the lease.
+        let mut giving_back = JoinSet::new();
         // Since when and how long it takes over no leftover task. `None` allows one now.
         let mut takeover_wait: Option<(Instant, Duration)> = None;
         loop {
@@ -111,7 +114,17 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             let queued = self.engine.queued().notified();
             let free = self.options.concurrency.get() - running.len();
             if free > 0 {
-                self.start(free, &mut takeover_wait, &mut running).await;
+                self.start(free, &mut takeover_wait, &mut running, &mut giving_back)
+                    .await;
+            }
+            // Before the next claim, which could otherwise take over some of these tasks, as
+            // their leases are over. Then their attempts would count. A shutdown waits too.
+            while !giving_back.is_empty() {
+                tokio::select! {
+                    biased;
+                    Some(ended) = running.join_next() => log_panic(ended),
+                    Some(ended) = giving_back.join_next() => log_panic(ended),
+                }
             }
             let has_room = running.len() < self.options.concurrency.get();
             let next_look = takeover_wait.map_or(self.options.poll_interval, |(since, wait)| {
@@ -136,6 +149,7 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         limit: usize,
         takeover_wait: &mut Option<(Instant, Duration)>,
         running: &mut JoinSet<()>,
+        giving_back: &mut JoinSet<()>,
     ) {
         takeover_wait.take_if(|(since, wait)| since.elapsed() >= *wait);
         let is_paced = !self.options.takeover_interval.is_zero();
@@ -154,6 +168,16 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
             Ok(tasks) => {
                 if is_paced && tasks.iter().any(|task| task.leftover) {
                     *takeover_wait = Some((Instant::now(), self.takeover_wait()));
+                }
+                let claim = leased_at.elapsed();
+                // Never after `hold` has sent a renewal: one that arrives late could renew
+                // the lease of the next claim, which gets the same attempt number.
+                if claim >= self.options.lease {
+                    for task in tasks {
+                        let worker = self.clone();
+                        giving_back.spawn(async move { worker.give_back(&task, claim).await });
+                    }
+                    return;
                 }
                 for task in tasks {
                     let worker = self.clone();
@@ -192,7 +216,8 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
         let mut held = Box::pin(unconstrained(self.hold(task.lease(), leased_at, stops)));
         let readable = tokio::select! {
             biased;
-            // First, as the lease can be over already after a slow claim.
+            // First, as the lease can be over already after a slow claim. The attempt counts,
+            // as a renewal may be on its way: see `start`.
             () = &mut held => {
                 tracing::warn!(task = %task.id, "dropped a task before its command started");
                 return Ok(());
@@ -399,6 +424,40 @@ impl<P: Program, S: Storage, H: Handler<P>> Worker<P, S, H> {
                 }
                 result => return result,
             }
+        }
+    }
+
+    /// After a claim that took longer than the lease. One call that is not repeated: a late
+    /// one could take back the attempt of the next claim.
+    async fn give_back(&self, task: &ClaimedTask, claim: Duration) {
+        tracing::warn!(
+            task = %task.id,
+            attempt = task.attempt,
+            lease = ?self.options.lease,
+            ?claim,
+            "did not start a command, as the claim took longer than the lease",
+        );
+        let storage = self.engine.storage();
+        let given_back = storage.reschedule(task.lease(), Duration::ZERO, AttemptUse::Unused);
+        let (task, attempt) = (task.id, task.attempt);
+        match timeout(self.options.store_timeout, given_back).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => tracing::warn!(
+                %task,
+                attempt,
+                "an attempt counts although its command did not start, as the lease was lost",
+            ),
+            Ok(Err(error)) => tracing::warn!(
+                %task,
+                attempt,
+                ?error,
+                "an attempt may count although its command did not start, as giving it back failed",
+            ),
+            Err(_) => tracing::warn!(
+                %task,
+                attempt,
+                "an attempt may count although its command did not start, as giving it back took too long",
+            ),
         }
     }
 
