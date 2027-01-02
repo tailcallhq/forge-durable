@@ -197,8 +197,13 @@ impl Tables {
             return false;
         };
         let task = &mut self.tasks[index];
-        task.due_at = from_now(delay);
+        let due_at = from_now(delay);
         task.leased = attempt == AttemptUse::Continues;
+        task.due_at = if task.leased {
+            task.due_at.max(due_at)
+        } else {
+            due_at
+        };
         if attempt == AttemptUse::Unused {
             task.attempts -= 1;
         }

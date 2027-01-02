@@ -54,9 +54,9 @@ pub trait Storage: Clone + Send + Sync + 'static {
         lease: Duration,
     ) -> impl Future<Output = Result<Vec<ClaimedTask>, Self::Error>> + Send;
 
-    /// Makes the task due this long from now: to renew the lease while the command
-    /// runs, or to try again later. Like [`Self::finish`], it returns whether the lease
-    /// was still held, and changes nothing if not.
+    /// Makes the task due this long from now, to try again later or to renew the lease. A
+    /// renewal may come late, so it never ends a lease sooner. Like [`Self::finish`], it
+    /// returns whether the lease was still held, and changes nothing if not.
     fn reschedule(
         &self,
         lease: Lease,

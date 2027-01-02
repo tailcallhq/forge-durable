@@ -92,6 +92,7 @@ contract! {
     a_lost_lease_cannot_commit_a_result
     a_lost_lease_does_not_harm_the_next_one
     renewing_extends_a_lease
+    renewing_never_shortens_a_lease
     a_retry_is_a_new_attempt
     a_retry_waits_for_its_delay
     an_unused_attempt_does_not_count
@@ -445,6 +446,16 @@ async fn renewing_extends_a_lease(setup: Setup<impl Storage>) {
     assert_eq!(actual, expected);
 }
 
+/// A renewal can arrive late, when another worker has a longer lease on the same attempt.
+async fn renewing_never_shortens_a_lease(setup: Setup<impl Storage>) {
+    let setup = setup.queue([task("1")]).claim(1);
+
+    let actual = setup.execute(renew_for(FIRST, Duration::ZERO)).await;
+
+    let expected = Report::new(Reply::Done(true)).state("0");
+    assert_eq!(actual, expected);
+}
+
 async fn a_retry_is_a_new_attempt(setup: Setup<impl Storage>) {
     let setup = setup.queue([task("1")]).claim(1);
 
@@ -533,7 +544,7 @@ async fn the_limit_includes_leftovers(setup: Setup<impl Storage>) {
 }
 
 async fn a_task_whose_renewed_lease_ends_is_a_leftover(setup: Setup<impl Storage>) {
-    let setup = setup.queue([task("1")]).claim(1);
+    let setup = setup.queue([task("1")]).claim_and_crash(1);
 
     let actual = setup.execute(renew_for(FIRST, Duration::ZERO)).await;
 
