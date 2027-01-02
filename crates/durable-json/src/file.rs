@@ -26,6 +26,25 @@ pub fn update<T>(
     result
 }
 
+/// The file that a change must replace: at the end of all links, as a rename would replace
+/// a link itself. That file may not exist yet.
+pub async fn follow_links(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    loop {
+        match tokio::fs::canonicalize(&path).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            real => return real,
+        }
+        // Links in a circle do not get here: they are another error.
+        let Ok(target) = tokio::fs::read_link(&path).await else {
+            return Ok(path);
+        };
+        // A relative target starts at the directory of the link.
+        path.pop();
+        path.push(target);
+    }
+}
+
 /// Locks a file of its own, because replacing the locked file would lose the lock. The
 /// system releases it when the file closes, also after a crash.
 pub async fn lock(path: &Path, retry: Duration) -> io::Result<File> {
