@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use diesel::QueryableByName;
 use diesel::sql_types::Text;
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use durable::{
     AttemptUse, Cause, ClaimedTask, Commit, Instance, InstanceId, NewTask, OrgId, Outcome, Owner,
     ProgramId, Storage, UserId,
@@ -315,6 +315,62 @@ impl SlowProxy {
     }
 }
 
+/// An empty database, and a user of the same name who may not create schemas in it.
+struct EmptyDatabase {
+    name: String,
+}
+
+impl EmptyDatabase {
+    async fn create() -> Self {
+        let name = format!("test_{}", Uuid::new_v4().simple());
+        execute(&url(), &format!("CREATE DATABASE {name}")).await;
+        execute(&url(), &format!("CREATE ROLE {name} LOGIN PASSWORD 'user'")).await;
+        Self { name }
+    }
+
+    /// Connects as the user.
+    fn setup(&self) -> Setup {
+        let (url, name) = (url(), &self.name);
+        let (_, address) = url.split_once('@').unwrap();
+        let (server, _) = address.split_once('/').unwrap();
+        let mut setup = Setup::new().url(&format!("postgres://{name}:user@{server}/{name}"));
+        // A busy machine can take long to open many connections at once.
+        setup.limits.connection_timeout = MINUTE;
+        setup
+    }
+
+    async fn allow_schemas(&self) {
+        let name = &self.name;
+        let grant = format!("GRANT CREATE ON DATABASE {name} TO {name}");
+        execute(&url(), &grant).await;
+    }
+
+    async fn forbid_schemas(&self) {
+        let name = &self.name;
+        let revoke = format!("REVOKE CREATE ON DATABASE {name} FROM {name}");
+        execute(&url(), &revoke).await;
+    }
+
+    /// Creates the schema for the user, as an administrator.
+    async fn create_schema(&self) {
+        let (url, name) = (url(), &self.name);
+        let (server, _) = url.rsplit_once('/').unwrap();
+        let schema = format!("CREATE SCHEMA durable AUTHORIZATION {name}");
+        execute(&format!("{server}/{name}"), &schema).await;
+    }
+
+    async fn remove(self) {
+        let name = self.name;
+        execute(&url(), &format!("DROP DATABASE {name} WITH (FORCE)")).await;
+        execute(&url(), &format!("DROP ROLE {name}")).await;
+    }
+}
+
+async fn execute(url: &str, statement: &str) {
+    let mut connection = AsyncPgConnection::establish(url).await.unwrap();
+    connection.batch_execute(statement).await.unwrap();
+}
+
 /// Returns whether Postgres closes all connections with this name within 30 s.
 async fn are_closed(name: &str) -> bool {
     let mut connection = AsyncPgConnection::establish(&url()).await.unwrap();
@@ -356,6 +412,48 @@ async fn migrating_again_changes_nothing() {
 
     let expected = Vec::<String>::new();
     assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrating_again_does_not_need_the_privilege_to_create_schemas() {
+    let database = EmptyDatabase::create().await;
+    database.allow_schemas().await;
+    let setup = database.setup().migrate().await;
+    database.forbid_schemas().await;
+
+    let actual = setup.postgres.migrate().await;
+
+    database.remove().await;
+    assert_eq!(actual.unwrap(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrating_can_use_a_schema_that_an_administrator_created() {
+    let database = EmptyDatabase::create().await;
+    database.create_schema().await;
+
+    let actual = database.setup().connect().postgres.migrate().await;
+
+    database.remove().await;
+    assert!(!actual.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_of_several_first_runs_migrates() {
+    let database = EmptyDatabase::create().await;
+    database.allow_schemas().await;
+    let mut runs = JoinSet::new();
+    for _ in 0..8 {
+        let setup = database.setup();
+        runs.spawn(async move { setup.connect().postgres.migrate().await });
+    }
+
+    let results = runs.join_all().await;
+
+    database.remove().await;
+    let migrated = results.into_iter().map(Result::unwrap);
+    let actual = migrated.filter(|applied| !applied.is_empty()).count();
+    assert_eq!(actual, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
