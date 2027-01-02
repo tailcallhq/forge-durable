@@ -201,6 +201,22 @@ check deploy deploy-break-giveback NoBlindFailure
 check deploy deploy-newfield EffectsStay
 check deploy deploy-giveback NoBlindFailure
 
+check jsonfile jsonfile holds
+check jsonfile jsonfile-three holds
+check jsonfile jsonfile-power holds
+check jsonfile jsonfile-syncs holds
+check jsonfile jsonfile-break-readearly OkStays
+check jsonfile jsonfile-break-inplace Whole
+check jsonfile jsonfile-break-nosync Whole
+check jsonfile jsonfile-break-droplock OkStays
+check jsonfile jsonfile-break-latewait NoLate
+# Must fail, to show that this wait happens.
+check jsonfile jsonfile-reach NeverWaitsForDropped
+# Must fail, to show why jsonfile-move leaves out OkStays.
+check jsonfile jsonfile-moved OkStays
+# A known counterexample of the code as it is: see README.md.
+check jsonfile jsonfile-unsynced OkStays
+
 if [ "${1:-}" != quick ]; then
   compare_views
   check durable view-two holds
@@ -215,6 +231,7 @@ if [ "${1:-}" != quick ]; then
   check locks locks-insts2 holds
   check cancel cancel-dropped2 holds
   check events events-more holds
+  check jsonfile jsonfile-move holds
 fi
 echo "part $part of $parts: ran $ran of $seen checks"
 [ $ran -gt 0 ] || bad=1
