@@ -13,7 +13,8 @@ CONSTANTS L,     \* lease
           Mode   \* "code", or broken on purpose: "nodeadline" and "notimeout" (hold does not
                  \* notice the end of the lease while it sleeps or renews), "fromanswer",
                  \* "fullpart" (hold always sleeps the same time, also if less is left), "spread"
-                 \* (hold sends R renewals, and spreads those still due over the time that is left)
+                 \* (hold sends R renewals, and spreads those still due over the time that is left),
+                 \* "shorten" (a renewal can move the end of a lease to an earlier time)
 
 VARIABLES pc,    \* claiming, sleep, renew (in hold, while the handler runs), or dropped
           db,    \* ticks until due_at of the lease in the database
@@ -93,6 +94,13 @@ Deadline == pc = "sleep" /\ loc = 0 /\ Mode # "nodeadline" /\ Drop
 LateRuns == /\ late /\ late' = FALSE /\ db' = (IF taken THEN db ELSE L)
             /\ UNCHANGED <<pc, loc, nap, due, rest, age, ran, taken, over>>
 
+\* reschedule.sql for a late renewal of an earlier holder, which gave back the same attempt number
+\* (attempts.tla) and whose lease is half as long. All other renewals set db to L, which is never less.
+Short == L \div 2
+OldRenewal == /\ ~taken /\ (pc = "claiming" => ran = "yes")
+              /\ db' = (IF Mode # "shorten" /\ db > Short THEN db ELSE Short)
+              /\ UNCHANGED <<pc, loc, nap, due, rest, age, ran, late, taken, over>>
+
 \* What the worker does at once, before time goes on
 Urgent == \/ pc = "sleep" /\ (nap = 0 \/ (Mode # "nodeadline" /\ loc = 0))
           \/ pc = "renew" /\ loc = 0 /\ Mode # "notimeout"
@@ -107,7 +115,7 @@ Tick == /\ ~Urgent /\ pc # "dropped"
         /\ UNCHANGED <<pc, due, rest, ran, late, taken>>
 
 Next == \/ ClaimRuns \/ ClaimAnswer \/ Wake \/ RenewalRuns \/ Renewed \/ Refused \/ Failed
-        \/ TimedOut \/ Deadline \/ LateRuns \/ TakeOver \/ Tick
+        \/ TimedOut \/ Deadline \/ LateRuns \/ OldRenewal \/ TakeOver \/ Tick
 Spec == Init /\ [][Next]_vars
 
 \* The worker never thinks that it has the lease for longer than the database does.

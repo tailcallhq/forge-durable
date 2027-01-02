@@ -223,8 +223,13 @@ impl Storage for Memory {
         let Some(task) = tables.leased(lease) else {
             return Ok(false);
         };
-        task.due_at = self.time_after(delay);
+        let due_at = self.time_after(delay);
         task.leased = attempt == AttemptUse::Continues;
+        task.due_at = if task.leased {
+            task.due_at.max(due_at)
+        } else {
+            due_at
+        };
         if attempt == AttemptUse::Unused {
             task.attempts -= 1;
         }
