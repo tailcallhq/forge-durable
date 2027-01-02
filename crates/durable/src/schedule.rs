@@ -39,9 +39,14 @@ impl Schedule {
             .year(Year::Disallowed)
             .fixed_time_rule(FixedTimeRule::NoWildcard)
             .build();
-        let cron = parser
+        let mut cron = parser
             .parse(cron)
             .map_err(|error| invalid(format!("{text:?}: {error}")))?;
+        if has_step(&text) {
+            // croner overlooks a step of 1, but not a wildcard. This changes no time itself,
+            // only what happens when the clocks change.
+            cron.pattern.seconds.from_wildcard = true;
+        }
         let time_zone = time_zone
             .parse()
             .map_err(|_| invalid(format!("unknown time zone {time_zone:?}")))?;
@@ -67,6 +72,14 @@ impl Schedule {
         let next = self.cron.find_next_occurrence(&after, false).ok()?;
         Some(next.into())
     }
+}
+
+/// Whether the seconds, minutes or hours of a valid cron expression have a `/`.
+fn has_step(cron: &str) -> bool {
+    let fields: Vec<_> = cron.split_whitespace().collect();
+    // All but the day, the month and the weekday. Nothing is left of `@daily`.
+    let times = fields.len().saturating_sub(3);
+    fields[..times].iter().any(|field| field.contains('/'))
 }
 
 impl TryFrom<Stored> for Schedule {
@@ -237,12 +250,67 @@ mod tests {
     #[test]
     fn wildcards_and_steps_run_again_in_a_repeated_hour() {
         // 02:45 the first time. The clocks then go back to 02:00.
-        let crons = ["*/15 * * * *", "0 * * * *", "0 */2 * * *", "0 0-23/2 * * *"];
+        let crons = [
+            "*/15 * * * *",
+            "0 * * * *",
+            "0 */2 * * *",
+            "0 0-23/2 * * *",
+            "0 0-5/2,12 * * *",
+        ];
 
         let actual = crons.map(|cron| next(cron, "Europe/Berlin", "2026-10-25T00:45:00Z"));
 
-        let expected = ["2026-10-25T01:00:00Z"; 4];
+        let expected = ["2026-10-25T01:00:00Z"; 5];
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn steps_of_1_run_again_in_a_repeated_hour() {
+        let crons = [
+            "0 */1 * * *",
+            "0 0-23/1 * * *",
+            "0-59/1 2 * * *",
+            "0-59/1 0 2 * * *",
+            "0 2-2/1 * * *",
+            "0 0-5/1,12 * * *",
+            "0 12,0-5/1 * * *",
+        ];
+
+        // 02:59 the first time. The clocks then go back to 02:00.
+        let actual = crons.map(|cron| next(cron, "Europe/Berlin", "2026-10-25T00:59:00Z"));
+
+        let expected = ["2026-10-25T01:00:00Z"; 7];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn steps_of_1_skip_the_gap() {
+        let crons = ["30 */1 * * *", "30 0-23/1 * * *", "30 0-2/1,12 * * *"];
+
+        let actual = crons.map(|cron| next(cron, "Europe/Berlin", "2026-03-29T00:30:00Z"));
+
+        let expected = [
+            "2026-03-29T01:30:00Z",
+            "2026-03-29T01:30:00Z",
+            "2026-03-29T10:30:00Z",
+        ];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn steps_of_days_do_not_matter_when_the_clocks_change() {
+        let crons = [
+            "30 2,14 */1 * *",
+            "30 2,14 * 1-12/1 *",
+            "30 2,14 * * 0-6/1",
+            "0 30 2,14 1-31/1 * *",
+        ];
+
+        let spring = crons.map(|cron| next(cron, "Europe/Berlin", "2026-03-29T00:30:00Z"));
+        let autumn = crons.map(|cron| next(cron, "Europe/Berlin", "2026-10-25T00:30:00Z"));
+
+        let expected = [["2026-03-29T01:00:00Z"; 4], ["2026-10-25T13:30:00Z"; 4]];
+        assert_eq!([spring, autumn], expected);
     }
 
     #[test]
@@ -306,6 +374,19 @@ mod tests {
 
         let expected = Schedule::cron("0 9 * * mon-fri", "Europe/Berlin").unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_stored_step_of_1_keeps_its_text_and_follows_the_clock() {
+        let setup = STORED.replace("0 9 * * mon-fri", "0  0-23/1 * * *");
+
+        let schedule: Schedule = serde_json::from_str(&setup).unwrap();
+        let stored = serde_json::to_string(&schedule).unwrap();
+        let after = DateTime::parse_from_rfc3339("2026-10-25T00:59:00Z").unwrap();
+        let next = schedule.next(after.into()).map(DateTime::<Utc>::from);
+
+        let expected = DateTime::parse_from_rfc3339("2026-10-25T01:00:00Z").unwrap();
+        assert_eq!((stored, next), (setup, Some(expected.into())));
     }
 
     #[test]
