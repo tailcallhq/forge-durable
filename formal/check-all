@@ -201,6 +201,16 @@ check deploy deploy-break-giveback NoBlindFailure
 check deploy deploy-newfield EffectsStay
 check deploy deploy-giveback NoBlindFailure
 
+check options options holds
+check options options-reverse holds
+check options options-same holds
+check options options-late-longer holds
+check options options-break-fromanswer NoOverlap
+check options options-break-again StartLimit
+# Known counterexamples of the code as it is: see README.md.
+check options options-late NoOverlap
+check options options-reason ReasonIsTrue
+
 check jsonfile jsonfile holds
 check jsonfile jsonfile-three holds
 check jsonfile jsonfile-power holds
