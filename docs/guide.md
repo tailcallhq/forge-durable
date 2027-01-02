@@ -66,6 +66,8 @@ Both return `false` if there was nothing to do, so repeat them after an error. I
 
 Set `connection_timeout` to `operation_timeout` or less. An attempt to connect goes on after its operation has timed out, and keeps its place among the `max_connections`. If Postgres or the network leaves such attempts without an answer, their places become free only after `connection_timeout`, so a longer one delays the recovery.
 
+A machine or its network can be lost in the middle of a commit, so that nobody closes the connection. Postgres then ends the transaction once it has heard nothing for `operation_timeout`, but for at most about 24 days. Until then, `send`, `stop` and `resume` of that instance wait, and can fail with `Timeout`. Its command goes to another worker once the transaction and the lease have both ended. So a long `operation_timeout` delays this recovery too. A commit that is slow but within `operation_timeout` is not cut off. `Postgres` sets this limit, `idle_in_transaction_session_timeout`, on its own connections, in place of any value from the server or the URL.
+
 Everything it stores is in the Postgres schema `durable`: the tables `instances`, `events` and `tasks`, and the list of its applied migrations. So it can share a database with your own tables and migrations.
 
 `Postgres::migrate` creates and updates all of this. Run it before a new release starts. The first run creates the schema, so its user needs the `CREATE` privilege on the database. While it runs, it uses one of the `max_connections`. If there is only one, other calls of the same `Postgres` and its clones wait for it, and can fail with `Timeout`.
