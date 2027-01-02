@@ -156,7 +156,7 @@ It has one command and one other claimer, clocks that run at the same speed, and
 | `cancel-late-resume`, `cancel-late-stop` | `StopHolds` or `ResumeHolds` only: 1 sender, 1 worker, 1 dropped transaction at a time |
 | `cancel-freeze` | `StopFreezes` only, with the same bounds |
 
-Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `StopHolds` and `StopFreezes` say nothing about a `stop` that found no instance: the first event can still be on its way, and there is no row to wait for. `SendEnds` assumes that Postgres ends a transaction after its connection is closed.
+Except in `cancel-live`, a run and the number of calls, drops and takeovers in it have no limit. It has one task, and only one caller that stops and resumes. It leaves out events of a running command, new tasks, the order in which rows are locked (`locks.tla` has it), and the pool. `StopHolds` and `StopFreezes` say nothing about a `stop` that found no instance: the first event can still be on its way, and there is no row to wait for. `SendEnds` assumes that Postgres ends a transaction after its connection is closed, or after `operation_timeout` if the machine is lost and nobody closes it.
 
 ### `events.tla`: the events of a handler, and shutdown
 

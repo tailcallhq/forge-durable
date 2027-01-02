@@ -2,10 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deadpool::Runtime;
-use diesel::QueryResult;
-use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+use diesel::sql_types::Text;
+use diesel::{ConnectionError, ConnectionResult, QueryResult, sql_query};
 use diesel_async::pooled_connection::deadpool::{Object, Pool, PoolError};
-use diesel_async::{AsyncMigrationHarness, AsyncPgConnection, SimpleAsyncConnection};
+use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig};
+use diesel_async::{
+    AsyncConnection, AsyncMigrationHarness, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection,
+};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use scopeguard::{ScopeGuard, guard};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -31,7 +34,10 @@ impl Database {
         url.parse::<tokio_postgres::Config>()
             .map_err(|_| InvalidDatabaseUrl)?;
 
-        let pool = Pool::builder(AsyncDieselConnectionManager::new(url))
+        let silence = limits.operation_timeout;
+        let mut config = ManagerConfig::default();
+        config.custom_setup = Box::new(move |url| Box::pin(open(url, silence)));
+        let pool = Pool::builder(AsyncDieselConnectionManager::new_with_config(url, config))
             .runtime(Runtime::Tokio1)
             .max_size(limits.max_connections)
             .create_timeout(Some(limits.connection_timeout))
@@ -103,4 +109,21 @@ impl Database {
         // Only fails if the runtime is shutting down, or if the task panicked.
         connecting.await.map_err(|_| PoolError::Closed)?
     }
+}
+
+/// Opens a connection for the pool, which limits the time of all of it. Postgres ends a
+/// transaction on it after this much silence. That never cuts off an operation with the
+/// same time limit, as its caller has given up by then.
+async fn open(url: &str, silence: Duration) -> ConnectionResult<AsyncPgConnection> {
+    // Rounded up, as 0 would mean no limit. The longest limit is about 24 days.
+    let millis = i32::try_from(silence.as_millis()).unwrap_or(i32::MAX);
+    let millis = millis.saturating_add(1).to_string();
+
+    let mut connection = AsyncPgConnection::establish(url).await?;
+    sql_query(include_str!("../sql/limit_transactions.sql"))
+        .bind::<Text, _>(millis)
+        .execute(&mut connection)
+        .await
+        .map_err(ConnectionError::CouldntSetupConfiguration)?;
+    Ok(connection)
 }
