@@ -67,6 +67,8 @@ Both return `false` if there was nothing to do, so repeat them after an error. I
 
 Set `connection_timeout` to `operation_timeout` or less. An attempt to connect goes on after its operation has timed out, and keeps its place among the `max_connections`. If Postgres or the network leaves such attempts without an answer, their places become free only after `connection_timeout`, so a longer one delays the recovery.
 
+A firewall or a failover can drop idle connections without closing them. `Postgres` checks a connection before it uses it, and waits up to `connection_timeout` for the answer. If none comes, it replaces this connection and all others that have not answered since the check began, instead of waiting for each of them. Calls that were already checking such a connection wait too. With a `connection_timeout` of less than half of `operation_timeout`, a call has time left to open a new connection. Otherwise it can fail with `Timeout`, and the next one finds a new connection.
+
 Everything it stores is in the Postgres schema `durable`: the tables `instances`, `events` and `tasks`, and the list of its applied migrations. So it can share a database with your own tables and migrations.
 
 Its connections always use the isolation level `read committed`, also if the database or its user has a stricter default. Your own connections keep that default.
