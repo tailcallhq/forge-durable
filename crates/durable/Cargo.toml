@@ -11,7 +11,8 @@ chrono-tz.workspace = true
 croner.workspace = true
 rand.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `float_roundtrip` reads each float in a state or command as the number that was stored.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
