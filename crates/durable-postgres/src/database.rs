@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use deadpool::Runtime;
 use diesel::{ConnectionError, ConnectionResult, QueryResult};
-use diesel_async::pooled_connection::deadpool::{Object, Pool, PoolError};
-use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig};
+use diesel_async::pooled_connection::deadpool::{Hook, HookError, Object, Pool, PoolError};
+use diesel_async::pooled_connection::{
+    AsyncDieselConnectionManager, ManagerConfig, PoolableConnection, RecyclingMethod,
+};
 use diesel_async::{
     AsyncConnection, AsyncMigrationHarness, AsyncPgConnection, SimpleAsyncConnection,
 };
@@ -35,11 +37,12 @@ impl Database {
 
         let mut config = ManagerConfig::default();
         config.custom_setup = Box::new(|url| Box::pin(open(url)));
+        config.recycling_method = RecyclingMethod::Fast; // As `check` does the rest.
         let pool = Pool::builder(AsyncDieselConnectionManager::new_with_config(url, config))
             .runtime(Runtime::Tokio1)
             .max_size(limits.max_connections)
             .create_timeout(Some(limits.connection_timeout))
-            .recycle_timeout(Some(limits.connection_timeout))
+            .pre_recycle(check(limits.connection_timeout))
             .build()
             .expect("a pool with a runtime always builds");
         Ok(Self {
@@ -117,4 +120,28 @@ async fn open(url: &str) -> ConnectionResult<AsyncPgConnection> {
         .await
         .map_err(ConnectionError::CouldntSetupConfiguration)?;
     Ok(connection)
+}
+
+/// Checks an idle connection before its next use. If one does not answer, the network may
+/// have dropped the others too. So this then refuses all that have not answered since,
+/// instead of waiting for each, and the pool opens new ones.
+fn check(time_limit: Duration) -> Hook<AsyncPgConnection> {
+    let trusted_since = Arc::new(Mutex::new(std::time::Instant::now()));
+    Hook::async_fn(move |connection: &mut AsyncPgConnection, metrics| {
+        let trusted_since = trusted_since.clone();
+        Box::pin(async move {
+            let started_at = std::time::Instant::now();
+            let answered_at = metrics.recycled.unwrap_or(metrics.created);
+            if answered_at < *trusted_since.lock().unwrap_or_else(PoisonError::into_inner) {
+                return Err(HookError::message("another connection did not answer"));
+            }
+            let ping = connection.ping(&RecyclingMethod::Verified);
+            let Ok(result) = timeout(time_limit, ping).await else {
+                let mut since = trusted_since.lock().unwrap_or_else(PoisonError::into_inner);
+                *since = started_at.max(*since);
+                return Err(HookError::message("the connection did not answer"));
+            };
+            result.map_err(|error| HookError::message(error.to_string()))
+        })
+    })
 }
