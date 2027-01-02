@@ -76,6 +76,8 @@ Everything it stores is in the Postgres schema `durable`: the tables `instances`
 
 A change survives a crash: it writes a new file and then swaps the two. Several processes can share the file, because each change takes a lock. That lock may not work on a network drive, so keep the file on a local disk.
 
+The path can be a symbolic link, also to a file that does not exist yet. Every change then goes to the file that the link points to, and the two other files are beside that one. Do not use hard links: the first change separates them, and each then has its own states and commands.
+
 Every change rewrites the whole file, so it gets slower as the file grows. Use Postgres for a service.
 
 ## Use another storage
