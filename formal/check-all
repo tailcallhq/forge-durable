@@ -192,6 +192,15 @@ check fair fair-break-starve NoStarvation
 # A known counterexample of the code as it is: see README.md.
 check fair fair-overtaken NotOvertaken
 
+check deploy deploy-nofault holds
+check deploy deploy-strict holds
+check deploy deploy-samefields holds
+check deploy deploy-break-version EffectsStay
+check deploy deploy-break-giveback NoBlindFailure
+# Known counterexamples of the code as it is: see README.md.
+check deploy deploy-newfield EffectsStay
+check deploy deploy-giveback NoBlindFailure
+
 if [ "${1:-}" != quick ]; then
   compare_views
   check durable view-two holds
