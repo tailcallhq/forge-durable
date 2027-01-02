@@ -15,11 +15,12 @@ pub fn read(path: &Path) -> Result<Tables, Error> {
 }
 
 /// Applies a change under the lock of [`lock`], and then releases it. Not async, so that
-/// nothing can drop it halfway: a write that goes on must not meet the next one.
+/// nothing can drop it halfway: a write that goes on must not meet the next one. The change
+/// also gets the path, for [`sync_rename`].
 pub fn update<T>(
     path: &Path,
     lock: File,
-    change: impl FnOnce(&mut Tables) -> Result<T, Error>,
+    change: impl FnOnce(&Path, &mut Tables) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let result = update_locked(path, change);
     drop(lock);
@@ -64,11 +65,11 @@ pub async fn lock(path: &Path, retry: Duration) -> io::Result<File> {
 /// Writes only if something changed, as most claims find nothing.
 fn update_locked<T>(
     path: &Path,
-    change: impl FnOnce(&mut Tables) -> Result<T, Error>,
+    change: impl FnOnce(&Path, &mut Tables) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let before = read_text(path)?;
     let mut tables = decode(&before)?;
-    let result = change(&mut tables)?;
+    let result = change(path, &mut tables)?;
     let after = serde_json::to_string_pretty(&tables).map_err(Error::Encode)?;
     if after != before {
         replace(path, &after)?;
@@ -98,8 +99,11 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     fs::rename(&new, path)?;
+    sync_rename(path)
+}
 
-    // The rename itself survives a power failure only once the directory is synced.
+/// The rename itself survives a power failure only once the directory is synced.
+pub fn sync_rename(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());

@@ -2,14 +2,16 @@
 //! every storage must do.
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::{sleep, spawn};
 use std::time::Duration;
 
 use durable::{
-    Cause, ClaimedTask, Commit, Instance, InstanceId, NewTask, OrgId, Owner, ProgramId, Snapshot,
-    Storage, UserId,
+    Cause, ClaimedTask, Commit, Instance, InstanceId, NewTask, OrgId, Outcome, Owner, ProgramId,
+    Snapshot, Storage, UserId,
 };
 use durable_json::{Error, JsonFile};
 use pretty_assertions::assert_eq;
@@ -174,6 +176,35 @@ async fn a_refused_state_writes_no_file() {
     let actual = setup.read();
 
     let expected = None;
+    assert_eq!(actual, expected);
+}
+
+/// Always the same event. Returns `None` after an error.
+#[cfg(unix)]
+async fn send_once(setup: &Setup) -> Option<Outcome> {
+    let commit = Commit {
+        cause: Cause::Named(Uuid::from_u128(1)),
+        ..commit("1")
+    };
+    setup.storage().commit(&program(), commit).await.ok()
+}
+
+/// Without read permission, files in the directory can be replaced, but it cannot be opened
+/// and so not synced. That does not stop root, so this test fails for that user.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repeated_event_is_confirmed_only_once_it_is_synced() {
+    let setup = Setup::new();
+    let allow = |mode| fs::set_permissions(setup.dir.path(), fs::Permissions::from_mode(mode));
+    allow(0o300).unwrap();
+    let first = send_once(&setup).await;
+    let unsynced = send_once(&setup).await;
+    allow(0o700).unwrap();
+    let synced = send_once(&setup).await;
+
+    let actual = [first, unsynced, synced];
+
+    let expected = [None, None, Some(Outcome::Ignored)];
     assert_eq!(actual, expected);
 }
 
