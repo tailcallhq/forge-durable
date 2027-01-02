@@ -22,9 +22,9 @@ pub struct JsonFile {
 }
 
 impl JsonFile {
-    /// Creates the file with the first change, but not its directory. Two more files
-    /// appear beside it, which end in `.lock` and `.new`. While someone else has the
-    /// lock, it tries again after each `lock_retry`.
+    /// Creates the file with the first change, but not its directory, and beside it two that
+    /// end in `.lock` and `.new`. It follows symbolic links, but hard links do not work.
+    /// While someone else has the lock, it tries again after each `lock_retry`.
     pub fn new(path: impl Into<PathBuf>, lock_retry: Duration) -> Self {
         let path = path.into().into();
         Self { path, lock_retry }
@@ -34,7 +34,8 @@ impl JsonFile {
         &self,
         change: impl FnOnce(&mut Tables) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let path = self.path.clone();
+        // Every path to the file must lead to the same lock.
+        let path = file::follow_links(&self.path).await?;
         // Not in the blocking call, which a shutdown would wait for. And a caller that gives
         // up while it waits must not change anything later, when another call may have
         // returned already.
